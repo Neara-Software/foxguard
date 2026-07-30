@@ -9,6 +9,8 @@ pub mod config;
 pub mod cross_file;
 pub mod csharp;
 pub mod csharp_taint;
+pub mod dart;
+pub mod dart_taint;
 pub mod generic_mode;
 pub mod go;
 pub mod go_taint;
@@ -65,6 +67,7 @@ pub enum TaintEngine {
     Bash,
     C,
     CSharp,
+    Dart,
     Go,
     Java,
     JavaScript,
@@ -696,6 +699,24 @@ impl RuleRegistry {
         register_rules!(
             registry,
             [
+                dart::NoHardcodedSecret,
+                dart::NoCommandInjection,
+                dart::NoWeakCrypto,
+                dart::NoInsecureTransport,
+                dart::NoTlsDisabled,
+                dart::NoSqlInjection,
+                dart::NoPathTraversal,
+                dart::NoWebviewJavascriptEnabled,
+                dart::NoInsecureRandom,
+                dart::TaintSqlInjection,
+                dart::TaintCommandInjection,
+                dart::TaintPathTraversal,
+            ]
+        );
+
+        register_rules!(
+            registry,
+            [
                 kotlin::NoSqlInjection,
                 kotlin::NoCommandInjection,
                 kotlin::NoUnsafeDeserialization,
@@ -1097,6 +1118,15 @@ fn builtin_taint_specs_for_language(language: Language) -> Vec<RegistryTaintSpec
                 rule_id,
                 language,
                 engine: TaintEngine::Solidity,
+                spec,
+            })
+            .collect(),
+        Language::Dart => dart_taint::dart_taint_rule_specs()
+            .into_iter()
+            .map(|(rule_id, spec)| RegistryTaintSpec {
+                rule_id,
+                language,
+                engine: TaintEngine::Dart,
                 spec,
             })
             .collect(),

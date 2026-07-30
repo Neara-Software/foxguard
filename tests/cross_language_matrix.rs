@@ -220,6 +220,22 @@ const MATRIX: &[MatrixRow] = &[
         taint_explain: Cell::NotApplicable("C has no taint engine"),
     },
     MatrixRow {
+        language: "Dart",
+        extension: "dart",
+        vulnerable_fixture: Some("vulnerable.dart"),
+        safe_fixture: Some("safe.dart"),
+        scan_vulnerable: Cell::Covered,
+        scan_safe: Cell::Covered,
+        diff: Cell::Covered,
+        secrets: Cell::Covered,
+        terminal: Cell::Covered,
+        json: Cell::Covered,
+        sarif: Cell::Covered,
+        cbom: Cell::Covered,
+        pqc: Cell::NotApplicable("Dart has no PQ rule registered"),
+        taint_explain: Cell::Covered,
+    },
+    MatrixRow {
         language: "Haskell",
         extension: "hs",
         vulnerable_fixture: Some("vulnerable.hs"),
@@ -396,7 +412,7 @@ fn coverage_report() -> String {
 
 #[test]
 fn matrix_inventory_has_all_source_languages_and_documented_gaps() {
-    assert_eq!(MATRIX.len(), 12, "matrix rows:\n{}", coverage_report());
+    assert_eq!(MATRIX.len(), 13, "matrix rows:\n{}", coverage_report());
 
     for row in MATRIX {
         for (cell_name, cell) in [

@@ -76,6 +76,14 @@ fn run_swift_taint(
 ) -> Vec<Finding> {
     crate::rules::swift::run_swift_taint_batched(s, t, ids)
 }
+fn run_dart_taint(
+    s: &str,
+    t: &tree_sitter::Tree,
+    _c: &FileContext<'_>,
+    ids: &HashSet<&str>,
+) -> Vec<Finding> {
+    crate::rules::dart::run_dart_taint_batched(s, t, ids)
+}
 fn run_scala_taint(
     s: &str,
     t: &tree_sitter::Tree,
@@ -128,6 +136,7 @@ const TAINT_DISPATCH: &[(TaintEngine, TaintRunner)] = &[
     (TaintEngine::Swift, run_swift_taint),
     (TaintEngine::Apex, run_apex_taint),
     (TaintEngine::Scala, run_scala_taint),
+    (TaintEngine::Dart, run_dart_taint),
 ];
 
 /// Result of a scan with metadata.
@@ -805,6 +814,7 @@ fn parse_inline_ignore(line: &str, language: Language) -> Option<(bool, InlineIg
             | Language::Swift
             | Language::Php
             | Language::Solidity
+            | Language::Dart
             // Regex-mode rules inherit C-style block comment suppression so
             // `/* foxguard: ignore */` works in files where that syntax is valid.
             | Language::Regex

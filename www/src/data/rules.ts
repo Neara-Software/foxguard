@@ -266,6 +266,21 @@ const solidityRules: Rule[] = [
   { id: 'solidity/taint-unprotected-selfdestruct', cwe: 'CWE-284', desc: 'Attacker-controlled recipient reaches selfdestruct/suicide without an access-control guard', severity: 'critical' },
 ];
 
+const dartRules: Rule[] = [
+  { id: 'dart/no-command-injection', cwe: 'CWE-78', desc: 'Potential command injection via Process with dynamic arguments', severity: 'critical' },
+  { id: 'dart/no-hardcoded-secret', cwe: 'CWE-798', desc: 'Hardcoded secret or credential detected', severity: 'high' },
+  { id: 'dart/no-insecure-random', cwe: 'CWE-338', desc: 'Non-cryptographic Random used for a security-sensitive value', severity: 'medium' },
+  { id: 'dart/no-insecure-transport', cwe: 'CWE-319', desc: 'Cleartext HTTP URL used for network communication', severity: 'medium' },
+  { id: 'dart/no-path-traversal', cwe: 'CWE-22', desc: 'File or Directory opened from a dynamically built path', severity: 'high' },
+  { id: 'dart/no-sql-injection', cwe: 'CWE-89', desc: 'SQL query built by string interpolation or concatenation', severity: 'high' },
+  { id: 'dart/no-tls-disabled', cwe: 'CWE-295', desc: 'TLS certificate validation disabled via badCertificateCallback', severity: 'critical' },
+  { id: 'dart/no-weak-crypto', cwe: 'CWE-327', desc: 'Weak hash algorithm (MD5 or SHA-1) from package:crypto', severity: 'medium' },
+  { id: 'dart/no-webview-js-enabled', cwe: 'CWE-79', desc: 'WebView configured with unrestricted JavaScript execution', severity: 'medium' },
+  { id: 'dart/taint-command-injection', cwe: 'CWE-78', desc: 'Tainted value reaches an OS command sink', severity: 'critical' },
+  { id: 'dart/taint-path-traversal', cwe: 'CWE-22', desc: 'Tainted value reaches a filesystem path sink', severity: 'high' },
+  { id: 'dart/taint-sql-injection', cwe: 'CWE-89', desc: 'Tainted value reaches a raw SQL sink', severity: 'critical' },
+];
+
 const haskellRules: Rule[] = [
   { id: 'semgrep/cardano-haskell/cbor-decoder-edge', cwe: 'CWE-248', desc: 'CBOR/serialisation decoder edge; verify malformed or truncated bytes return a clean decoder error, not a panic or wrong state.', severity: 'high' },
   { id: 'semgrep/cardano-haskell/ffi-foreign-import', cwe: 'CWE-125', desc: 'Haskell FFI boundary; verify every ByteString/Ptr length assumption against the actual buffer length.', severity: 'critical' },
@@ -318,6 +333,7 @@ export const ruleGroups: RuleGroup[] = [
   { name: 'Swift', slug: 'swift', rules: swiftRules },
   { name: 'Kotlin', slug: 'kt', rules: kotlinRules },
   { name: 'Solidity', slug: 'sol', rules: solidityRules },
+  { name: 'Dart', slug: 'dart', rules: dartRules },
   { name: 'Haskell', slug: 'hs', rules: haskellRules },
   { name: 'Nginx', slug: 'nginxconf', rules: nginxconfRules },
   { name: 'Apache', slug: 'apacheconf', rules: apacheconfRules },
@@ -327,4 +343,4 @@ export const ruleGroups: RuleGroup[] = [
 ];
 
 export const totalRules = ruleGroups.reduce((sum, g) => sum + g.rules.length, 0);
-export const productLanguageCount = 17;
+export const productLanguageCount = 18;

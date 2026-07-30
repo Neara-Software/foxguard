@@ -26,6 +26,7 @@ const LANGUAGE_ORDER: &[Language] = &[
     Language::Swift,
     Language::Kotlin,
     Language::Solidity,
+    Language::Dart,
     Language::Haskell,
     Language::NginxConf,
     Language::ApacheConf,
