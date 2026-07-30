@@ -61,6 +61,7 @@ use crate::rules::bash_taint;
 use crate::rules::c_taint;
 use crate::rules::common::get_source_line;
 use crate::rules::csharp_taint;
+use crate::rules::dart_taint;
 use crate::rules::go_taint;
 use crate::rules::java_taint;
 use crate::rules::javascript_taint;
@@ -2828,6 +2829,16 @@ fn to_swift_spec(g: &GenericSpec) -> swift_taint::TaintSpec {
     }
 }
 
+/// Convert the generic spec into a Dart taint spec.
+///
+/// Every `*_taint` module re-exports the same `taint_engine::NodeMatcher` /
+/// `TaintSpec`, so this is the identical conversion `to_swift_spec` already
+/// performs. Delegating avoids a third byte-identical copy of the 28-arm
+/// matcher match.
+fn to_dart_spec(g: &GenericSpec) -> dart_taint::TaintSpec {
+    to_swift_spec(g)
+}
+
 fn to_swift_matcher(m: &GenericMatcher) -> swift_taint::NodeMatcher {
     match m {
         GenericMatcher::Attribute {
@@ -3440,6 +3451,12 @@ impl TaintFindingView {
             hops: f.hops,
         }
     }
+    /// `dart_taint::TaintFinding` is the same re-exported
+    /// `taint_engine::TaintFinding`, so this delegates rather than duplicating.
+    fn from_dart(f: dart_taint::TaintFinding) -> Self {
+        Self::from_swift(f)
+    }
+
     fn from_swift(f: swift_taint::TaintFinding) -> Self {
         Self {
             sink_start_byte: f.sink_start_byte,
@@ -3617,6 +3634,13 @@ impl Rule for SemgrepTaintRule {
                 apex_taint::analyze_tree(tree.root_node(), source, &spec, None)
                     .into_iter()
                     .map(TaintFindingView::from_apex)
+                    .collect()
+            }
+            Language::Dart => {
+                let spec = to_dart_spec(&self.spec);
+                dart_taint::analyze_tree(tree.root_node(), source, &spec, None)
+                    .into_iter()
+                    .map(TaintFindingView::from_dart)
                     .collect()
             }
             Language::Swift => {
@@ -4141,6 +4165,10 @@ pub fn parse_taint_rule(yaml: &YamlValue) -> TaintRuleParse {
                         detected = Some(Language::Swift);
                         break;
                     }
+                    "dart" => {
+                        detected = Some(Language::Dart);
+                        break;
+                    }
                     _ => {}
                 }
             }
@@ -4148,7 +4176,7 @@ pub fn parse_taint_rule(yaml: &YamlValue) -> TaintRuleParse {
                 Some(l) => l,
                 None => {
                     return TaintRuleParse::Skip(format!(
-                        "taint rule `{}` targets unsupported languages; Python, JavaScript/TypeScript, Go, Java, C, Kotlin, Ruby, PHP, C#, Bash, Solidity, Scala, Apex, and Swift are supported",
+                        "taint rule `{}` targets unsupported languages; Python, JavaScript/TypeScript, Go, Java, C, Kotlin, Ruby, PHP, C#, Bash, Solidity, Scala, Apex, Swift, and Dart are supported",
                         id
                     ));
                 }

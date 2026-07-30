@@ -1,6 +1,6 @@
 # Architecture
 
-foxguard is a Rust-native static analyzer with tree-sitter parsers for 12 source languages plus configuration formats (nginx, Apache, HAProxy, Dockerfile, package manifests). It runs at linter speed locally and ships as a CLI, GitHub App, Claude Code plugin, VS Code extension, and GitHub Action.
+foxguard is a Rust-native static analyzer with tree-sitter parsers for 13 source languages plus configuration formats (nginx, Apache, HAProxy, Dockerfile, package manifests). It runs at linter speed locally and ships as a CLI, GitHub App, Claude Code plugin, VS Code extension, and GitHub Action.
 
 ## Rule model: Rust core + bundled YAML + external YAML
 
@@ -18,7 +18,7 @@ The `queries/` subfolder under `dirty-frag-class/` holds CodeQL `.ql` queries an
 
 ## Engine
 
-`src/engine/parser.rs` parses source into tree-sitter trees with per-language grammars (`tree-sitter-python`, `tree-sitter-go`, ...). `src/engine/scanner.rs` is the parallel scanner driver (rayon, `ignore::WalkBuilder`) that batches AST rules by analysis requirement (`SyntaxTree` vs `FileContext`). The default registry wires built-in taint specs for 14 languages: Python, JavaScript/TypeScript, Go, Java, C, Kotlin, C#, Ruby, PHP, Swift, Bash, Solidity, Scala, and Apex. Cross-file (interprocedural, across-file) taint is supported for Python, JavaScript, Go, Java, C#, Ruby, and PHP (with bounded multi-hop chains for Python); the rest are intra-file. The Semgrep-compatible YAML bridge loads external taint rules against the same per-language engines under `src/rules/*_taint.rs`. Design and limits are documented in `docs/taint-tracking.md`. Cross-file taint summaries live in `src/rules/cross_file.rs`.
+`src/engine/parser.rs` parses source into tree-sitter trees with per-language grammars (`tree-sitter-python`, `tree-sitter-go`, ...). `src/engine/scanner.rs` is the parallel scanner driver (rayon, `ignore::WalkBuilder`) that batches AST rules by analysis requirement (`SyntaxTree` vs `FileContext`). The default registry wires built-in taint specs for 15 languages: Python, JavaScript/TypeScript, Go, Java, C, Kotlin, C#, Ruby, PHP, Swift, Bash, Solidity, Scala, Apex, and Dart. Cross-file (interprocedural, across-file) taint is supported for Python, JavaScript, Go, Java, C#, Ruby, and PHP (with bounded multi-hop chains for Python); the rest are intra-file. The Semgrep-compatible YAML bridge loads external taint rules against the same per-language engines under `src/rules/*_taint.rs`. Design and limits are documented in `docs/taint-tracking.md`. Cross-file taint summaries live in `src/rules/cross_file.rs`.
 
 ## Integrations
 

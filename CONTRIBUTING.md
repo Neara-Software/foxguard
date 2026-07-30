@@ -25,13 +25,61 @@ Add a Rust rule (per the steps above) when the detection needs cross-file taint,
 
 ## Adding a language
 
+Most of these sites are **not** enforced by the compiler. Missing one usually
+means the language half-works in a way that looks fine — Dart shipped with a
+grammar, a `Language` variant, and extension detection, yet every AST pattern
+silently matched nothing for several releases. Work the list.
+
+**Required — the compiler catches these:**
+
 1. Add the tree-sitter grammar to `Cargo.toml`
-2. Add a `Language` variant in `src/lib.rs`
-3. Update `src/engine/parser.rs` and `src/engine/scanner.rs`
-4. Update `src/rules/semgrep_compat.rs` language mapping
-5. Create `src/rules/<language>.rs` with rules
-6. Register in `src/rules/mod.rs`
-7. Add a test fixture in `tests/fixtures/`
+2. Add a `Language` variant plus a `Display` arm in `src/lib.rs`
+3. Add the grammar arm in `src/engine/parser.rs`
+4. Add the `comment_markers` arm in `src/engine/scanner.rs`
+5. Add slug / display name / array name in `src/bin/gen_rules_ts.rs`
+
+**Required — silently wrong if missed:**
+
+6. `detect_language` in `src/engine/scanner.rs` (else files are never scanned)
+7. `map_language` in `src/rules/semgrep_compat.rs` (else YAML rules never load)
+8. `REGEX_MODE_ALL_LANGUAGES` in `src/rules/semgrep_compat.rs`
+9. `ALL_LANGUAGES` in `src/rules/generic_mode.rs`
+10. The block-comment list in `src/engine/scanner.rs`, if the language has
+    `/* */` (else `/* foxguard: ignore */` does nothing)
+11. `LANGUAGE_ORDER` in `src/bin/gen_rules_ts.rs`, if the language will have
+    Rust rules (else they never reach the website)
+12. `RESERVED_RULE_ID_NAMESPACES` in `src/rules/semgrep_compat.rs`, so external
+    YAML can't squat your rule-id namespace
+
+**Check that AST patterns actually match.** Write a `languages: [<lang>]` rule
+with a *statement-level* `pattern:` using both `$METAVAR` and `...`, and confirm
+it fires. If the grammar can't parse a bare statement — or parses it into a
+declaration node, as Dart does — add an arm to `prepare_pattern_for_grammar`
+(`src/rules/semgrep_compat.rs`) and teach `first_meaningful_node` to unwrap it.
+Do not rely on `has_error()` alone to decide whether wrapping is needed.
+
+**Optional, per depth of support:**
+
+13. `src/rules/<language>.rs` + `pub mod` + a `register_rules!` block in
+    `src/rules/mod.rs`
+14. Taint: `<language>_taint.rs`, a `TaintEngine` variant, an arm in
+    `builtin_taint_specs_for_language`, a row in `TAINT_DISPATCH`
+    (`src/engine/scanner.rs`), an arm plus `to_<lang>_spec` in
+    `src/rules/semgrep_taint.rs`, **and** the language-detection match in the
+    same file that gates which taint rules load
+15. `metavariable-type:` support: `decl_type_for` and
+    `metavariable_type_enforceable`
+
+**Tests and docs:**
+
+16. `parses_<lang>_without_errors` in `src/engine/parser.rs`
+17. `tests/fixtures/vulnerable.<ext>` and `safe.<ext>`
+18. A `MatrixRow` in `tests/cross_language_matrix.rs` (and bump the row count)
+19. `tests/semgrep_parity_<lang>.rs`
+20. Regenerate `www/src/data/rules.ts`
+21. `vscode-extension/src/supportedFiles.ts` and `package.json`
+22. Language counts in `README.md`, `ARCHITECTURE.md`, `Cargo.toml`,
+    `docs/taint-tracking.md`, `COMPATIBILITY.md`
 
 ## Development
 

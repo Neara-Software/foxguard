@@ -17,6 +17,10 @@ Supported manifests:
 - `requirements.txt` (`PyPI`, exact `==` pins only)
 - `poetry.lock` (`PyPI`)
 - `Pipfile.lock` (`PyPI`)
+- `yarn.lock` (`npm`, classic v1 and Berry)
+- `pubspec.lock` (`Pub`, Dart/Flutter — `source: hosted` entries only; git,
+  path, and sdk dependencies are skipped because they have no pub.dev identity
+  and no OSV coverage)
 
 `foxguard sca` runs dependency vulnerability scanning only. `foxguard --sca`
 adds dependency vulnerability findings to a normal source scan, so existing
@@ -24,8 +28,11 @@ manifest rules, including post-quantum dependency checks, continue to run.
 
 ## OSV Lookup
 
-Online mode sends package ecosystem, normalized package name, installed
-version, and package URL to OSV's batch query API. Findings include the OSV
+Online mode sends package ecosystem, normalized package name, and installed
+version to OSV's batch query API. The package URL is deliberately *not* sent:
+OSV rejects a query carrying both a purl and a name/ecosystem pair
+(`name specified in a PURL query`, HTTP 400). The purl is still reported on
+findings and in CycloneDX output. Findings include the OSV
 vulnerability id, dependency name, installed version, fixed version when OSV
 reports one, advisory severity when present, package URL, ecosystem, source
 database, and dependency path.

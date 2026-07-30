@@ -193,6 +193,7 @@ fn taint_language_supported(lang: &str) -> bool {
             | "scala"
             | "apex"
             | "swift"
+            | "dart"
     )
 }
 

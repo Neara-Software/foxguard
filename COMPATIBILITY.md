@@ -146,13 +146,34 @@ Language mapping:
 - Go
 - HCL / Terraform (`.tf`, `.hcl`, `.tfvars`; the `hcl` and `terraform` language selectors both map to the HCL parser. This unlocks the Semgrep registry's `terraform/` rule pack — predominantly `pattern-regex` and `pattern` + `metavariable-regex` rules.)
 
-Other languages mapped by the `languages:` selector: Ruby, Java, PHP, Rust, C#, Swift, Kotlin, C.
+Other languages mapped by the `languages:` selector: Ruby, Java, PHP, Rust, C#, Swift, Kotlin, C, Dart.
 
 Rule loading:
 
 - load a single YAML file
 - load a directory recursively
 - deduplicate language aliases that map to the same foxguard parser
+
+## Dart notes
+
+Dart patterns are wrapped before parsing (`prepare_dart_pattern`), because a
+bare Dart statement parses **without error** into the wrong node kind — `print(x);`
+at top level is a valid `external_function_declaration`. The wrap decision keys
+on the resulting node kind rather than on parse success.
+
+Known limitations:
+
+- **`$X` inside a string literal is interpolation, not a metavariable.** Dart's
+  `"$name"` syntax parses to `template_substitution`, so `pattern: "SELECT $TABLE"`
+  will not bind `$TABLE`. Use `pattern-regex`, or a `metavariable-regex` on the
+  enclosing expression.
+- **`metavariable-type:` is unsupported for Dart.** Rules that use it are
+  skipped rather than loaded with the constraint dropped (which would
+  over-match). Dart's `formal_parameter` does carry a `type` child, so this is a
+  tractable follow-up.
+- `...` is substituted for an inert placeholder before parsing, because Dart's
+  spread operator is only legal inside collection literals. Statement-position
+  ellipses additionally get a synthesized `;`, which Dart requires.
 
 ## Generic mode (`languages: [generic]`)
 

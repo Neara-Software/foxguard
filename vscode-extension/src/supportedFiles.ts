@@ -14,6 +14,7 @@ const SUPPORTED_EXTENSIONS = new Set([
   ".swift",
   ".kt", ".kts",
   ".c", ".h",
+  ".dart",
 ]);
 
 export function isSupportedFile(filePath: string): boolean {

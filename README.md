@@ -26,10 +26,10 @@ npx foxguard .
 
 ## Why
 
-- 200+ built-in rules across 12 source languages, plus config and manifest checks
-- Taint tracking for 14 languages, with cross-file analysis for Python, JavaScript, Go, Java, Ruby, PHP, C#, and Kotlin
+- 200+ built-in rules across 13 source languages, plus config and manifest checks
+- Taint tracking for 15 languages, with cross-file analysis for Python, JavaScript, Go, Java, Ruby, PHP, C#, and Kotlin
 - Fast local and CI scans, with diff mode for “what did this branch add?”
-- Secrets scanning, OSV-backed dependency scanning, and post-quantum crypto audit
+- Secrets scanning, OSV-backed dependency scanning (npm, PyPI, crates.io, Pub), and post-quantum crypto audit
 - Semgrep/OpenGrep-compatible YAML bridge that loads ~98% of the public registry ([coverage report](docs/parity/registry-coverage.md))
 - Terminal, JSON, SARIF, CycloneDX 1.6 CBOM, and Semgrep-compatible JSON output
 
