@@ -41,6 +41,8 @@ enum LockfileKind {
     Pnpm,
     PackageLock,
     Yarn,
+    BazelMavenLock,
+    BazelStarlark,
 }
 
 #[derive(Debug, Clone)]
@@ -365,6 +367,14 @@ fn lockfile_kind(path: &Path) -> Option<LockfileKind> {
         "pnpm-lock.yaml" => Some(LockfileKind::Pnpm),
         "package-lock.json" => Some(LockfileKind::PackageLock),
         "yarn.lock" => Some(LockfileKind::Yarn),
+        "MODULE.bazel" | "WORKSPACE" | "WORKSPACE.bazel" | "WORKSPACE.bzlmod" => {
+            Some(LockfileKind::BazelStarlark)
+        }
+        // rules_jvm_external pinned lockfiles: maven_install.json by default,
+        // <name>_install.json for named maven repositories. The parser
+        // validates the JSON shape, so unrelated *_install.json files yield
+        // no packages.
+        name if name.ends_with("_install.json") => Some(LockfileKind::BazelMavenLock),
         _ => None,
     }
 }
@@ -378,6 +388,8 @@ fn parse_lockfile_packages(source: &str, path: &Path) -> Vec<PackageRef> {
         Some(LockfileKind::Pnpm) => parse_pnpm_lock(source, path),
         Some(LockfileKind::PackageLock) => parse_package_lock(source, path),
         Some(LockfileKind::Yarn) => parse_yarn_lock(source, path),
+        Some(LockfileKind::BazelMavenLock) => parse_maven_install_json(source, path),
+        Some(LockfileKind::BazelStarlark) => parse_bazel_starlark(source, path),
         None => Vec::new(),
     }
 }
@@ -685,6 +697,270 @@ fn yarn_berry_resolution(resolution: &str) -> Option<(String, String)> {
     Some((name.to_string(), version.to_string()))
 }
 
+/// Parses a rules_jvm_external pinned lockfile (`maven_install.json`).
+/// Supports both the current format (top-level `artifacts` map keyed by
+/// `group:artifact`) and the legacy v1 format (`dependency_tree` with
+/// Maven coordinate strings).
+fn parse_maven_install_json(source: &str, path: &Path) -> Vec<PackageRef> {
+    let Ok(doc) = serde_json::from_str::<Value>(source) else {
+        return Vec::new();
+    };
+    let mut packages = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(artifacts) = doc.get("artifacts").and_then(|value| value.as_object()) {
+        for (key, metadata) in artifacts {
+            let Some(version) = metadata.get("version").and_then(|value| value.as_str()) else {
+                continue;
+            };
+            let mut parts = key.split(':');
+            let (Some(group), Some(artifact)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if group.is_empty() || artifact.is_empty() || version.is_empty() {
+                continue;
+            }
+            let display_name = format!("{group}:{artifact}");
+            if !seen.insert((display_name.clone(), version.to_string())) {
+                continue;
+            }
+            let key_pat = format!("\"{key}\"");
+            let (start, end) = find_pattern_span(source, &key_pat);
+            packages.push(package_ref(
+                "Maven",
+                &display_name,
+                version,
+                source,
+                path,
+                start,
+                end,
+            ));
+        }
+    }
+
+    if let Some(deps) = doc
+        .get("dependency_tree")
+        .and_then(|value| value.get("dependencies"))
+        .and_then(|value| value.as_array())
+    {
+        for dep in deps {
+            let Some(coord) = dep.get("coord").and_then(|value| value.as_str()) else {
+                continue;
+            };
+            let Some((group, artifact, version)) = parse_maven_coordinate(coord) else {
+                continue;
+            };
+            let display_name = format!("{group}:{artifact}");
+            if !seen.insert((display_name.clone(), version.clone())) {
+                continue;
+            }
+            let coord_pat = format!("\"{coord}\"");
+            let (start, end) = find_pattern_span(source, &coord_pat);
+            packages.push(package_ref(
+                "Maven",
+                &display_name,
+                &version,
+                source,
+                path,
+                start,
+                end,
+            ));
+        }
+    }
+
+    packages
+}
+
+/// Extracts Maven dependencies declared in Bazel Starlark files: pinned
+/// coordinate strings such as `"com.google.guava:guava:31.1-jre"` passed to
+/// `maven_install(artifacts = [...])` in WORKSPACE or
+/// `maven.install(artifacts = [...])` in MODULE.bazel, plus
+/// `maven.artifact(group = ..., artifact = ..., version = ...)` calls.
+fn parse_bazel_starlark(source: &str, path: &Path) -> Vec<PackageRef> {
+    let mut packages = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut offset = 0;
+    while let Some(open) = source[offset..].find('"') {
+        let literal_start = offset + open + 1;
+        let Some(close) = source[literal_start..].find('"') else {
+            break;
+        };
+        let literal_end = literal_start + close;
+        offset = literal_end + 1;
+        let literal = &source[literal_start..literal_end];
+        if literal.contains('\\') {
+            continue;
+        }
+        let Some((group, artifact, version)) = parse_maven_coordinate(literal) else {
+            continue;
+        };
+        let display_name = format!("{group}:{artifact}");
+        if !seen.insert((display_name.clone(), version.clone())) {
+            continue;
+        }
+        packages.push(package_ref(
+            "Maven",
+            &display_name,
+            &version,
+            source,
+            path,
+            literal_start - 1,
+            literal_end + 1,
+        ));
+    }
+
+    collect_bazel_artifact_calls(source, path, &mut seen, &mut packages);
+    packages
+}
+
+/// Collects `maven.artifact(...)` calls, which declare one dependency each
+/// via keyword arguments (or positionally: group, artifact, version).
+fn collect_bazel_artifact_calls(
+    source: &str,
+    path: &Path,
+    seen: &mut HashSet<(String, String)>,
+    packages: &mut Vec<PackageRef>,
+) {
+    const MARKER: &str = ".artifact(";
+    let mut offset = 0;
+    while let Some(pos) = source[offset..].find(MARKER) {
+        let call_start = offset + pos;
+        let args_start = call_start + MARKER.len();
+        let Some(args_end) = starlark_call_end(source, args_start) else {
+            break;
+        };
+        offset = args_end + 1;
+        let args = &source[args_start..args_end];
+        let group = starlark_string_kwarg(args, "group");
+        let artifact = starlark_string_kwarg(args, "artifact");
+        let version = starlark_string_kwarg(args, "version");
+        let (group, artifact, version) = match (group, artifact, version) {
+            (Some(group), Some(artifact), Some(version)) => (group, artifact, version),
+            _ => {
+                let positional = starlark_positional_strings(args);
+                let [Some(group), Some(artifact), Some(version)] = [
+                    positional.first().copied(),
+                    positional.get(1).copied(),
+                    positional.get(2).copied(),
+                ] else {
+                    continue;
+                };
+                (group, artifact, version)
+            }
+        };
+        if group.is_empty() || artifact.is_empty() || version.is_empty() {
+            continue;
+        }
+        let display_name = format!("{group}:{artifact}");
+        if !seen.insert((display_name.clone(), version.to_string())) {
+            continue;
+        }
+        packages.push(package_ref(
+            "Maven",
+            &display_name,
+            version,
+            source,
+            path,
+            call_start,
+            args_end + 1,
+        ));
+    }
+}
+
+/// Finds the closing parenthesis for a call whose arguments start at
+/// `args_start`, skipping over string literals.
+fn starlark_call_end(source: &str, args_start: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut depth = 1usize;
+    let mut in_string = false;
+    let mut index = args_start;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => in_string = !in_string,
+            b'(' if !in_string => depth += 1,
+            b')' if !in_string => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+fn starlark_string_kwarg<'a>(args: &'a str, name: &str) -> Option<&'a str> {
+    let mut search = 0;
+    while let Some(pos) = args[search..].find(name) {
+        let abs = search + pos;
+        search = abs + name.len();
+        let preceded_by_ident = args[..abs]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.');
+        if preceded_by_ident {
+            continue;
+        }
+        let rest = args[abs + name.len()..].trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('"') else {
+            continue;
+        };
+        return rest.find('"').map(|end| &rest[..end]);
+    }
+    None
+}
+
+/// Returns leading positional string arguments (stops at the first keyword
+/// argument or non-string positional).
+fn starlark_positional_strings(args: &str) -> Vec<&str> {
+    let mut values = Vec::new();
+    for part in args.split(',') {
+        let part = part.trim();
+        let Some(rest) = part.strip_prefix('"') else {
+            break;
+        };
+        let Some(end) = rest.find('"') else {
+            break;
+        };
+        values.push(&rest[..end]);
+    }
+    values
+}
+
+/// Parses a Maven coordinate of the form `group:artifact:version`,
+/// `group:artifact:packaging:version`, or
+/// `group:artifact:packaging:classifier:version`.
+fn parse_maven_coordinate(value: &str) -> Option<(String, String, String)> {
+    let parts: Vec<&str> = value.split(':').collect();
+    if !(3..=5).contains(&parts.len()) {
+        return None;
+    }
+    if parts.iter().any(|part| {
+        part.is_empty()
+            || !part
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+    }) {
+        return None;
+    }
+    let version = parts[parts.len() - 1];
+    if !version.starts_with(|ch: char| ch.is_ascii_digit()) {
+        return None;
+    }
+    Some((
+        parts[0].to_string(),
+        parts[1].to_string(),
+        version.to_string(),
+    ))
+}
+
 fn package_ref(
     ecosystem: &str,
     display_name: &str,
@@ -749,6 +1025,7 @@ fn package_purl(ecosystem: &str, name: &str, version: &str) -> String {
             format!("pkg:npm/{encoded}@{version}")
         }
         "npm" => format!("pkg:npm/{name}@{version}"),
+        "Maven" => format!("pkg:maven/{}@{version}", name.replacen(':', "/", 1)),
         _ => format!("pkg:generic/{name}@{version}"),
     }
 }
@@ -1309,7 +1586,122 @@ fn compare_ecosystem_versions(ecosystem: &str, left: &str, right: &str) -> Optio
     {
         return compare_semver_versions(left, right);
     }
+    if ecosystem.eq_ignore_ascii_case("Maven") {
+        return Some(compare_maven_versions(left, right));
+    }
     None
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MavenVersionToken {
+    Number(u64),
+    Qualifier(String),
+}
+
+/// Compares Maven versions following the ordering rules of Maven's
+/// `ComparableVersion`: tokens split on `.`, `-`, `_`, and digit/letter
+/// transitions; numeric tokens outrank qualifiers; known qualifiers order as
+/// alpha < beta < milestone < rc < snapshot < release < sp; and trailing
+/// null tokens (`.0`, `-final`) compare equal to their absence, so
+/// `1.0.0` == `1` and `1.0-alpha1` < `1.0`.
+fn compare_maven_versions(left: &str, right: &str) -> Ordering {
+    let left = maven_version_tokens(left);
+    let right = maven_version_tokens(right);
+    for index in 0..left.len().max(right.len()) {
+        let ordering = compare_maven_tokens(left.get(index), right.get(index));
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    Ordering::Equal
+}
+
+fn maven_version_tokens(value: &str) -> Vec<MavenVersionToken> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut current_is_digit = false;
+
+    for ch in value.trim().chars().flat_map(char::to_lowercase) {
+        if matches!(ch, '.' | '-' | '_' | '+') {
+            flush_maven_token(&mut current, current_is_digit, &mut tokens);
+            continue;
+        }
+        let is_digit = ch.is_ascii_digit();
+        if !current.is_empty() && is_digit != current_is_digit {
+            flush_maven_token(&mut current, current_is_digit, &mut tokens);
+        }
+        current.push(ch);
+        current_is_digit = is_digit;
+    }
+    flush_maven_token(&mut current, current_is_digit, &mut tokens);
+    tokens
+}
+
+fn flush_maven_token(
+    current: &mut String,
+    current_is_digit: bool,
+    tokens: &mut Vec<MavenVersionToken>,
+) {
+    if current.is_empty() {
+        return;
+    }
+    let token = if current_is_digit {
+        match current.parse::<u64>() {
+            Ok(number) => MavenVersionToken::Number(number),
+            // Numeric run too large for u64; fall back to qualifier ordering.
+            Err(_) => MavenVersionToken::Qualifier(std::mem::take(current)),
+        }
+    } else {
+        MavenVersionToken::Qualifier(std::mem::take(current))
+    };
+    current.clear();
+    tokens.push(token);
+}
+
+/// Rank of a Maven qualifier token; a missing token counts as a release.
+/// Unknown qualifiers rank after `sp` and compare lexically among themselves.
+fn maven_qualifier_rank(qualifier: &str) -> u8 {
+    match qualifier {
+        "alpha" | "a" => 0,
+        "beta" | "b" => 1,
+        "milestone" | "m" => 2,
+        "rc" | "cr" => 3,
+        "snapshot" => 4,
+        "" | "final" | "ga" | "release" => 5,
+        "sp" => 6,
+        _ => 7,
+    }
+}
+
+fn compare_maven_tokens(
+    left: Option<&MavenVersionToken>,
+    right: Option<&MavenVersionToken>,
+) -> Ordering {
+    use MavenVersionToken::{Number, Qualifier};
+    match (left, right) {
+        (None, None) => Ordering::Equal,
+        (Some(Number(left)), Some(Number(right))) => left.cmp(right),
+        (Some(Number(number)), None) => number.cmp(&0),
+        (None, Some(Number(number))) => 0.cmp(number),
+        (Some(Number(_)), Some(Qualifier(_))) => Ordering::Greater,
+        (Some(Qualifier(_)), Some(Number(_))) => Ordering::Less,
+        (left, right) => {
+            let left = match left {
+                Some(Qualifier(qualifier)) => qualifier.as_str(),
+                _ => "",
+            };
+            let right = match right {
+                Some(Qualifier(qualifier)) => qualifier.as_str(),
+                _ => "",
+            };
+            let by_rank = maven_qualifier_rank(left).cmp(&maven_qualifier_rank(right));
+            if by_rank != Ordering::Equal || maven_qualifier_rank(left) != 7 {
+                by_rank
+            } else {
+                left.cmp(right)
+            }
+        }
+    }
 }
 
 fn compare_pep440_versions(left: &str, right: &str) -> Option<Ordering> {
@@ -1563,6 +1955,158 @@ acorn@^7.0.0:
             berry[0].purl,
             "pkg:npm/%40cspotcode/source-map-support@0.8.1"
         );
+    }
+
+    #[test]
+    fn parses_maven_install_json_artifacts_format() {
+        let source = "{\"artifacts\":{\"com.google.guava:guava\":{\"shasums\":{\"jar\":\"abc\"},\"version\":\"31.1-jre\"}},\"version\":\"2\"}";
+        let packages = parse_maven_install_json(source, Path::new("maven_install.json"));
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].ecosystem, "Maven");
+        assert_eq!(packages[0].name, "com.google.guava:guava");
+        assert_eq!(packages[0].version, "31.1-jre");
+        assert_eq!(
+            packages[0].purl,
+            "pkg:maven/com.google.guava/guava@31.1-jre"
+        );
+    }
+
+    #[test]
+    fn parses_maven_install_json_dependency_tree_format() {
+        let source = "{\"dependency_tree\":{\"dependencies\":[{\"coord\":\"com.fasterxml.jackson.core:jackson-databind:2.9.10\"},{\"coord\":\"com.fasterxml.jackson.core:jackson-databind:jar:sources:2.9.10\"}]}}";
+        let packages = parse_maven_install_json(source, Path::new("maven_install.json"));
+        assert_eq!(packages.len(), 1, "sources classifier should deduplicate");
+        assert_eq!(
+            packages[0].name,
+            "com.fasterxml.jackson.core:jackson-databind"
+        );
+        assert_eq!(packages[0].version, "2.9.10");
+    }
+
+    #[test]
+    fn parses_bazel_starlark_coordinate_strings() {
+        let source = concat!(
+            "maven_install(\n",
+            "    artifacts = [\n",
+            "        \"com.google.guava:guava:31.1-jre\",\n",
+            "        \"org.apache.logging.log4j:log4j-core:2.14.1\",\n",
+            "    ],\n",
+            "    repositories = [\"https://repo1.maven.org/maven2\"],\n",
+            ")\n",
+        );
+        let packages = parse_bazel_starlark(source, Path::new("WORKSPACE"));
+        assert_eq!(packages.len(), 2);
+        assert_eq!(packages[0].name, "com.google.guava:guava");
+        assert_eq!(packages[0].version, "31.1-jre");
+        assert_eq!(packages[0].line, 3);
+        assert_eq!(packages[1].name, "org.apache.logging.log4j:log4j-core");
+    }
+
+    #[test]
+    fn parses_bazel_module_artifact_calls() {
+        let source = concat!(
+            "maven = use_extension(\"@rules_jvm_external//:extensions.bzl\", \"maven\")\n",
+            "maven.artifact(\n",
+            "    group = \"org.yaml\",\n",
+            "    artifact = \"snakeyaml\",\n",
+            "    version = \"1.26\",\n",
+            ")\n",
+            "maven.artifact(\"junit\", \"junit\", \"4.13.2\")\n",
+            "maven.install(artifacts = [\"io.netty:netty-handler:4.1.94.Final\"])\n",
+        );
+        let packages = parse_bazel_starlark(source, Path::new("MODULE.bazel"));
+        let names: Vec<_> = packages
+            .iter()
+            .map(|package| (package.name.as_str(), package.version.as_str()))
+            .collect();
+        assert!(names.contains(&("org.yaml:snakeyaml", "1.26")), "{names:?}");
+        assert!(names.contains(&("junit:junit", "4.13.2")), "{names:?}");
+        assert!(
+            names.contains(&("io.netty:netty-handler", "4.1.94.Final")),
+            "{names:?}"
+        );
+        assert_eq!(packages.len(), 3);
+    }
+
+    #[test]
+    fn bazel_starlark_ignores_non_coordinate_strings() {
+        let source = concat!(
+            "load(\"@bazel_tools//tools/build_defs/repo:http.bzl\", \"http_archive\")\n",
+            "container_pull(digest = \"sha256:abcdef\", registry = \"gcr.io\")\n",
+            "bazel_dep(name = \"rules_java\", version = \"7.4.0\")\n",
+        );
+        assert!(parse_bazel_starlark(source, Path::new("WORKSPACE")).is_empty());
+    }
+
+    #[test]
+    fn maven_version_ordering_follows_maven_rules() {
+        for (left, right, expected) in [
+            ("1", "1.0.0", Ordering::Equal),
+            ("1.0", "1.0-final", Ordering::Equal),
+            ("1.0-alpha1", "1.0", Ordering::Less),
+            ("1.0-SNAPSHOT", "1.0", Ordering::Less),
+            ("1.0-rc1", "1.0-beta2", Ordering::Greater),
+            ("1.0-sp1", "1.0", Ordering::Greater),
+            ("2.9.10", "2.9.10.1", Ordering::Less),
+            ("31.0-jre", "31.1-jre", Ordering::Less),
+            ("5.2.0.RELEASE", "5.2.0", Ordering::Equal),
+            ("4.1.94.Final", "4.1.100.Final", Ordering::Less),
+            ("1.0a1", "1.0", Ordering::Less),
+            ("10.0.1", "9.9.9", Ordering::Greater),
+        ] {
+            assert_eq!(
+                compare_maven_versions(left, right),
+                expected,
+                "{left} vs {right}"
+            );
+        }
+    }
+
+    #[test]
+    fn maven_range_matching_uses_maven_version_ordering() {
+        let package = package_ref(
+            "Maven",
+            "org.apache.logging.log4j:log4j-core",
+            "2.14.1",
+            "\"org.apache.logging.log4j:log4j-core:2.14.1\"\n",
+            Path::new("MODULE.bazel"),
+            0,
+            45,
+        );
+        let affected = OsvAffected {
+            package: Some(OsvPackage {
+                name: Some("org.apache.logging.log4j:log4j-core".to_string()),
+                ecosystem: Some("Maven".to_string()),
+                purl: None,
+            }),
+            ranges: vec![OsvRange {
+                range_type: Some("ECOSYSTEM".to_string()),
+                events: vec![
+                    OsvEvent {
+                        introduced: Some("2.0-beta9".to_string()),
+                        ..OsvEvent::default()
+                    },
+                    OsvEvent {
+                        fixed: Some("2.15.0".to_string()),
+                        ..OsvEvent::default()
+                    },
+                ],
+            }],
+            versions: Vec::new(),
+        };
+        assert!(affected_package_matches(&package, &affected));
+        assert!(affected_version_matches(&package, &affected));
+
+        let fixed = package_ref(
+            "Maven",
+            "org.apache.logging.log4j:log4j-core",
+            "2.17.1",
+            "\"org.apache.logging.log4j:log4j-core:2.17.1\"\n",
+            Path::new("MODULE.bazel"),
+            0,
+            45,
+        );
+        assert!(!affected_version_matches(&fixed, &affected));
     }
 
     #[test]

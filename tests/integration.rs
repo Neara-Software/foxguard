@@ -6141,6 +6141,22 @@ mod config_files {
                 "9.0.2",
                 "9.0.3",
                 "HIGH"
+            ),
+            osv_fixture(
+                "OSV-MAVEN-JACKSON",
+                "Maven",
+                "com.fasterxml.jackson.core:jackson-databind",
+                "2.9.10",
+                "2.9.10.1",
+                "CRITICAL"
+            ),
+            osv_fixture(
+                "OSV-MAVEN-LOG4J",
+                "Maven",
+                "org.apache.logging.log4j:log4j-core",
+                "2.14.1",
+                "2.15.0",
+                "CRITICAL"
             )
         ]);
         fs::write(
@@ -6172,7 +6188,7 @@ mod config_files {
         );
         let findings: Vec<serde_json::Value> = scan_json_findings_from_slice(&output.stdout);
         assert!(
-            findings.len() >= 6,
+            findings.len() >= 8,
             "expected SCA findings for all supported lockfiles, got {findings:#?}"
         );
 
@@ -6229,6 +6245,24 @@ mod config_files {
             "npm",
             "OSV-NPM-JWT",
             "9.0.3",
+        );
+        assert_sca_finding(
+            &findings,
+            "maven_install.json",
+            "com.fasterxml.jackson.core:jackson-databind",
+            "2.9.10",
+            "Maven",
+            "OSV-MAVEN-JACKSON",
+            "2.9.10.1",
+        );
+        assert_sca_finding(
+            &findings,
+            "MODULE.bazel",
+            "org.apache.logging.log4j:log4j-core",
+            "2.14.1",
+            "Maven",
+            "OSV-MAVEN-LOG4J",
+            "2.15.0",
         );
     }
 
@@ -6482,7 +6516,9 @@ mod config_files {
         assert_eq!(finding["dep_source"], "OSV");
         assert!(
             finding["dep_purl"].as_str().is_some_and(|purl| {
-                purl.contains(dep_name) && purl.ends_with(&format!("@{dep_version}"))
+                // Maven purls separate group and artifact with `/`, not `:`.
+                (purl.contains(dep_name) || purl.contains(&dep_name.replacen(':', "/", 1)))
+                    && purl.ends_with(&format!("@{dep_version}"))
             }),
             "expected dep_purl for {dep_name}, got {}",
             finding["dep_purl"]
