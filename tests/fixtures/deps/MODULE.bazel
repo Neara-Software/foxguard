@@ -1,0 +1,18 @@
+module(name = "deps-fixture", version = "1.0")
+
+bazel_dep(name = "rules_jvm_external", version = "6.0")
+
+maven = use_extension("@rules_jvm_external//:extensions.bzl", "maven")
+maven.install(
+    artifacts = [
+        "org.apache.logging.log4j:log4j-core:2.14.1",
+        "io.netty:netty-handler:4.1.94.Final",
+    ],
+    repositories = ["https://repo1.maven.org/maven2"],
+)
+maven.artifact(
+    group = "org.yaml",
+    artifact = "snakeyaml",
+    version = "1.26",
+)
+use_repo(maven, "maven")
