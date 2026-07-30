@@ -407,7 +407,7 @@ fn detect_config_language(path: &Path) -> Option<Language> {
         "httpd.conf" | "apache2.conf" => return Some(Language::ApacheConf),
         "haproxy.cfg" => return Some(Language::HAProxyConf),
         "Cargo.lock" | "requirements.txt" | "poetry.lock" | "Pipfile.lock" | "pnpm-lock.yaml"
-        | "package-lock.json" => return Some(Language::Manifest),
+        | "package-lock.json" | "pubspec.lock" => return Some(Language::Manifest),
         _ => {}
     }
 

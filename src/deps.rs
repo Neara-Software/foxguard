@@ -41,6 +41,7 @@ enum LockfileKind {
     Pnpm,
     PackageLock,
     Yarn,
+    Pubspec,
 }
 
 #[derive(Debug, Clone)]
@@ -134,11 +135,15 @@ struct OsvQuery {
     package: OsvQueryPackage,
 }
 
+/// OSV rejects a query that carries **both** `purl` and `name`/`ecosystem`
+/// ("name specified in a PURL query", HTTP 400). We send the name/ecosystem
+/// form, which OSV supports for every ecosystem we emit — including `Pub`.
+/// The purl is still carried on [`PackageRef`] for findings, CycloneDX output,
+/// and local advisory matching; it just must not go into the query.
 #[derive(Debug, Serialize)]
 struct OsvQueryPackage {
     name: String,
     ecosystem: String,
-    purl: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -365,6 +370,7 @@ fn lockfile_kind(path: &Path) -> Option<LockfileKind> {
         "pnpm-lock.yaml" => Some(LockfileKind::Pnpm),
         "package-lock.json" => Some(LockfileKind::PackageLock),
         "yarn.lock" => Some(LockfileKind::Yarn),
+        "pubspec.lock" => Some(LockfileKind::Pubspec),
         _ => None,
     }
 }
@@ -378,8 +384,60 @@ fn parse_lockfile_packages(source: &str, path: &Path) -> Vec<PackageRef> {
         Some(LockfileKind::Pnpm) => parse_pnpm_lock(source, path),
         Some(LockfileKind::PackageLock) => parse_package_lock(source, path),
         Some(LockfileKind::Yarn) => parse_yarn_lock(source, path),
+        Some(LockfileKind::Pubspec) => parse_pubspec_lock(source, path),
         None => Vec::new(),
     }
+}
+
+/// Parse a Dart/Flutter `pubspec.lock` into pub.dev package references.
+///
+/// Shape:
+///
+/// ```yaml
+/// packages:
+///   dio:
+///     dependency: "direct main"
+///     description:
+///       name: dio
+///       url: "https://pub.dev"
+///     source: hosted
+///     version: "5.4.0"
+/// ```
+///
+/// Only `source: hosted` entries are emitted. `git`, `path`, and `sdk`
+/// dependencies have no OSV coverage and no meaningful pub.dev identity, so
+/// including them would produce phantom packages — the same reasoning as the
+/// `crates.io-index` guard in [`parse_cargo_lock`].
+fn parse_pubspec_lock(source: &str, path: &Path) -> Vec<PackageRef> {
+    let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(source) else {
+        return Vec::new();
+    };
+    let Some(packages) = doc.get("packages").and_then(|value| value.as_mapping()) else {
+        return Vec::new();
+    };
+
+    packages
+        .iter()
+        .filter_map(|(key, entry)| {
+            if entry.get("source").and_then(|value| value.as_str()) != Some("hosted") {
+                return None;
+            }
+            let version = entry.get("version").and_then(|value| value.as_str())?;
+            // A dependency override can make the map key differ from the real
+            // published package name; `description.name` is authoritative.
+            let name = entry
+                .get("description")
+                .and_then(|desc| desc.get("name"))
+                .and_then(|value| value.as_str())
+                .or_else(|| key.as_str())?;
+
+            let name_pat = format!("  {}:", key.as_str().unwrap_or(name));
+            let version_pat = format!("version: \"{version}\"");
+            let (start, end) = find_name_version_offset(source, &name_pat, &version_pat)
+                .unwrap_or_else(|| find_pattern_span(source, &version_pat));
+            Some(package_ref("Pub", name, version, source, path, start, end))
+        })
+        .collect()
 }
 
 fn parse_cargo_lock(source: &str, path: &Path) -> Vec<PackageRef> {
@@ -749,6 +807,7 @@ fn package_purl(ecosystem: &str, name: &str, version: &str) -> String {
             format!("pkg:npm/{encoded}@{version}")
         }
         "npm" => format!("pkg:npm/{name}@{version}"),
+        "Pub" => format!("pkg:pub/{name}@{version}"),
         _ => format!("pkg:generic/{name}@{version}"),
     }
 }
@@ -843,7 +902,6 @@ fn query_osv(packages: &[PackageRef]) -> Result<BTreeMap<String, Vec<OsvVulnerab
                 package: OsvQueryPackage {
                     name: package.name.clone(),
                     ecosystem: package.ecosystem.clone(),
-                    purl: package.purl.clone(),
                 },
             })
             .collect(),
@@ -1306,6 +1364,11 @@ fn compare_ecosystem_versions(ecosystem: &str, left: &str, right: &str) -> Optio
     if ecosystem.eq_ignore_ascii_case("npm")
         || ecosystem.eq_ignore_ascii_case("crates.io")
         || ecosystem.eq_ignore_ascii_case("cargo")
+        // pub.dev versions are semver 2.0. This arm is load-bearing: OSV's Pub
+        // advisories use `ECOSYSTEM` ranges, which route here, so returning
+        // `None` would make every Dart advisory silently fail to match and the
+        // scan report clean.
+        || ecosystem.eq_ignore_ascii_case("Pub")
     {
         return compare_semver_versions(left, right);
     }
@@ -1505,6 +1568,125 @@ mod tests {
             )[0]
             .purl,
             "pkg:npm/elliptic@6.5.4"
+        );
+        assert_eq!(
+            parse_pubspec_lock(
+                "packages:\n  dio:\n    source: hosted\n    version: \"5.4.0\"\n",
+                Path::new("pubspec.lock")
+            )[0]
+            .purl,
+            "pkg:pub/dio@5.4.0"
+        );
+    }
+
+    /// `pubspec.lock` must yield only `source: hosted` packages — git, path, and
+    /// sdk dependencies have no pub.dev identity and no OSV coverage.
+    #[test]
+    fn parses_pubspec_lock_hosted_packages_only() {
+        let source = include_str!("../tests/fixtures/deps/pubspec.lock");
+        let packages = parse_pubspec_lock(source, Path::new("pubspec.lock"));
+
+        let names: Vec<&str> = packages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["dio", "http"],
+            "only hosted packages may be extracted, got {names:?}"
+        );
+
+        let dio = &packages[0];
+        assert_eq!(dio.ecosystem, "Pub");
+        assert_eq!(dio.version, "4.0.0");
+        assert_eq!(dio.purl, "pkg:pub/dio@4.0.0");
+        assert!(dio.line > 0, "span must point into the file");
+    }
+
+    /// A dependency override can make the `packages:` map key differ from the
+    /// published name; `description.name` wins.
+    #[test]
+    fn pubspec_lock_prefers_description_name() {
+        let packages = parse_pubspec_lock(
+            "packages:\n  aliased_key:\n    description:\n      name: real_package\n      url: \"https://pub.dev\"\n    source: hosted\n    version: \"1.2.3\"\n",
+            Path::new("pubspec.lock"),
+        );
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].name, "real_package");
+        assert_eq!(packages[0].purl, "pkg:pub/real_package@1.2.3");
+    }
+
+    /// OSV's Pub advisories use `ECOSYSTEM` ranges, which route through
+    /// `compare_ecosystem_versions`. Without a Pub arm this returns `None` and
+    /// every Dart advisory silently fails to match.
+    #[test]
+    fn pub_versions_compare_as_semver() {
+        assert_eq!(
+            compare_ecosystem_versions("Pub", "4.0.0", "5.0.0"),
+            Some(Ordering::Less),
+            "dio 4.0.0 must sort below the 5.0.0 fix for GHSA-9324-jv53-9cc8"
+        );
+        assert_eq!(
+            compare_ecosystem_versions("Pub", "0.13.3", "0.13.3"),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            compare_ecosystem_versions("Pub", "5.1.0", "5.0.0"),
+            Some(Ordering::Greater)
+        );
+    }
+
+    /// End-to-end range matching against a real-shaped Pub advisory: OSV's
+    /// GHSA-9324-jv53-9cc8 (dio, CVE-2021-31402) is `ECOSYSTEM` introduced 0,
+    /// fixed 5.0.0. 4.0.0 is vulnerable; 5.0.0 is not.
+    #[test]
+    fn pubspec_package_matches_pub_advisory_range() {
+        let advisory = OsvVulnerability {
+            id: "GHSA-9324-jv53-9cc8".to_string(),
+            summary: Some("dio vulnerable to CRLF injection".to_string()),
+            affected: vec![OsvAffected {
+                package: Some(OsvPackage {
+                    name: Some("dio".to_string()),
+                    ecosystem: Some("Pub".to_string()),
+                    purl: None,
+                }),
+                versions: Vec::new(),
+                ranges: vec![OsvRange {
+                    range_type: Some("ECOSYSTEM".to_string()),
+                    events: vec![
+                        OsvEvent {
+                            introduced: Some("0".to_string()),
+                            ..OsvEvent::default()
+                        },
+                        OsvEvent {
+                            fixed: Some("5.0.0".to_string()),
+                            ..OsvEvent::default()
+                        },
+                    ],
+                }],
+            }],
+            database_specific: Some(serde_json::json!({ "severity": "HIGH" })),
+            ..OsvVulnerability::default()
+        };
+
+        let vulnerable = parse_pubspec_lock(
+            "packages:\n  dio:\n    source: hosted\n    version: \"4.0.0\"\n",
+            Path::new("pubspec.lock"),
+        );
+        // `match_local_advisories` inserts an entry for every package, so the
+        // meaningful assertion is on the advisory list, not on key presence.
+        let hits = match_local_advisories(&vulnerable, std::slice::from_ref(&advisory));
+        assert_eq!(
+            hits[&vulnerable[0].key()].len(),
+            1,
+            "dio 4.0.0 is below the 5.0.0 fix and must match"
+        );
+
+        let patched = parse_pubspec_lock(
+            "packages:\n  dio:\n    source: hosted\n    version: \"5.0.0\"\n",
+            Path::new("pubspec.lock"),
+        );
+        let clean = match_local_advisories(&patched, std::slice::from_ref(&advisory));
+        assert!(
+            clean[&patched[0].key()].is_empty(),
+            "dio 5.0.0 carries the fix and must NOT match"
         );
     }
 
