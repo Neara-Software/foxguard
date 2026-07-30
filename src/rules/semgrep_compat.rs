@@ -1231,8 +1231,17 @@ impl CompiledAstPattern {
     }
 }
 
-const GO_ELLIPSIS_PLACEHOLDER: &str = "__foxguard_semgrep_ellipsis";
+/// Inert identifier substituted for `...` so grammars that reject a bare
+/// ellipsis still parse the pattern. Recognised back as an ellipsis by
+/// [`is_ellipsis_pattern`]. Shared by the Go and Dart preparation arms.
+const SEMGREP_ELLIPSIS_PLACEHOLDER: &str = "__foxguard_semgrep_ellipsis";
 const GO_METAVAR_PREFIX: &str = "__foxguard_semgrep_meta_";
+
+/// Synthetic wrapper function name used by the Dart preparation arm. Patterns
+/// that are themselves a function named `_` are indistinguishable from the
+/// wrapper, which is acceptable: unwrapping one yields its body, and a bare
+/// `void _() {...}` pattern is not a shape real rules use.
+const DART_WRAPPER_NAME: &str = "_";
 
 /// Rewrite/wrap a Semgrep pattern in language-specific boilerplate so the
 /// grammar parses it without falling back to misleading `ERROR` nodes.
@@ -1260,8 +1269,171 @@ fn prepare_pattern_for_grammar(source: String, lang: Language) -> String {
 
             format!("package _\nfunc _() {{\n{source}\n}}\n")
         }
+        Language::Dart => prepare_dart_pattern(source),
         _ => source,
     }
+}
+
+/// Dart pattern preparation.
+///
+/// Dart needs a different strategy from Go because **a bare Dart statement
+/// parses without error into the wrong node kind**. `print(x);` at top level is
+/// a valid *external function declaration*, so it yields
+/// `external_function_declaration → function_signature` with
+/// `has_error() == false`. The Go arm's "only wrap when the bare parse fails"
+/// heuristic therefore never fires for Dart, and the pattern silently compiles
+/// to a declaration that can never match a `call_expression` in a target file.
+/// The failure mode is silence, not an error — see `dart_call_pattern_matches`.
+///
+/// So the wrap decision keys on the resulting **node kind**, not on parse
+/// success: if the bare pattern's meaningful node is a genuine top-level
+/// declaration, keep it; otherwise wrap in `void _() { … }` so it parses as a
+/// statement/expression.
+///
+/// `...` is substituted for an inert identifier first, unconditionally: it is a
+/// parse error in every statement position (Dart's spread operator is only
+/// legal inside collection literals), and `Process.run($CMD, ...)` otherwise
+/// degrades into a Dart 3 `object_pattern`. Metavariables need no rewriting —
+/// `$` is a legal Dart identifier character, so `$X` parses as `identifier`.
+fn prepare_dart_pattern(source: String) -> String {
+    let source = dart_substitute_ellipsis(&source);
+
+    if dart_pattern_is_top_level_declaration(&source) {
+        return source;
+    }
+
+    let wrapped = format!("void {DART_WRAPPER_NAME}() {{\n{source}\n}}\n");
+    if dart_parses_cleanly(&wrapped) {
+        return wrapped;
+    }
+
+    // Class-member patterns (bare method declarations, field declarations) are
+    // only valid inside a class body.
+    let class_scoped = format!("class _ {{\n{source}\n}}\n");
+    if dart_parses_cleanly(&class_scoped) {
+        return class_scoped;
+    }
+
+    wrapped
+}
+
+/// Substitute `...` with [`SEMGREP_ELLIPSIS_PLACEHOLDER`], adding a terminating
+/// `;` when the ellipsis stands in **statement** position.
+///
+/// Dart, unlike Go, requires a semicolon after an expression statement, so a
+/// bare placeholder inside a block (`void f() { ... }`) parses to an `ERROR`
+/// node. Argument-position ellipses (`print(...)`) must *not* get one.
+/// Bracket depth distinguishes the two.
+///
+/// String literals are skipped entirely: `"..."` is Semgrep's match-any-string
+/// pattern (see [`is_any_string_pattern`]) and must survive intact.
+fn dart_substitute_ellipsis(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut depth: i32 = 0;
+    let mut string_delim: Option<u8> = None;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+
+        if let Some(delim) = string_delim {
+            out.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == delim {
+                string_delim = None;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' | b'"' => {
+                string_delim = Some(b);
+                out.push(b);
+                i += 1;
+            }
+            b'(' | b'[' => {
+                depth += 1;
+                out.push(b);
+                i += 1;
+            }
+            b')' | b']' => {
+                depth -= 1;
+                out.push(b);
+                i += 1;
+            }
+            b'.' if bytes[i..].starts_with(b"...") => {
+                out.extend_from_slice(SEMGREP_ELLIPSIS_PLACEHOLDER.as_bytes());
+                i += 3;
+                let already_terminated = source[i..].trim_start().starts_with(';');
+                if depth == 0 && !already_terminated {
+                    out.push(b';');
+                }
+            }
+            _ => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+
+    // Only ASCII was inserted and every other byte was copied verbatim, so the
+    // result is still valid UTF-8.
+    String::from_utf8(out).unwrap_or_else(|_| source.to_string())
+}
+
+fn dart_parses_cleanly(source: &str) -> bool {
+    parse_file(source, Language::Dart).is_some_and(|tree| !tree.root_node().has_error())
+}
+
+/// Dart node kinds that are genuine top-level declarations, i.e. patterns that
+/// should be matched as-is rather than wrapped in a synthetic function.
+///
+/// `external_function_declaration` and a bare `function_signature` are
+/// deliberately **absent**: those are what a call expression such as
+/// `print(x);` degrades into, and treating them as top-level declarations is
+/// exactly the silent-mismatch bug this function exists to avoid.
+const DART_TOP_LEVEL_KINDS: &[&str] = &[
+    "class_definition",
+    "class_declaration",
+    "mixin_declaration",
+    "extension_declaration",
+    "enum_declaration",
+    "type_alias",
+    "import_or_export",
+    "import_specification",
+    "export_specification",
+    "library_name",
+    "part_directive",
+    "part_of_directive",
+];
+
+fn dart_pattern_is_top_level_declaration(source: &str) -> bool {
+    let Some(tree) = parse_file(source, Language::Dart) else {
+        return false;
+    };
+    if tree.root_node().has_error() {
+        return false;
+    }
+    let Some(node) = first_meaningful_node(tree.root_node(), source) else {
+        return false;
+    };
+
+    if DART_TOP_LEVEL_KINDS.contains(&node.kind()) {
+        return true;
+    }
+
+    // A `function_declaration` is top-level only when it carries a body; the
+    // bodiless form is the `print(x);` misparse in disguise.
+    node.kind() == "function_declaration"
+        && node
+            .children(&mut node.walk())
+            .any(|child| child.kind() == "function_body")
 }
 
 fn rewrite_go_semgrep_micro_syntax(source: &str) -> String {
@@ -1271,13 +1443,13 @@ fn rewrite_go_semgrep_micro_syntax(source: &str) -> String {
     let rewritten = metavars
         .replace_all(source, format!("{GO_METAVAR_PREFIX}$1"))
         .to_string()
-        .replace("...", GO_ELLIPSIS_PLACEHOLDER);
+        .replace("...", SEMGREP_ELLIPSIS_PLACEHOLDER);
 
     static FUNC_ELLIPSIS_RE: OnceLock<Regex> = OnceLock::new();
     let func_ellipsis_params = FUNC_ELLIPSIS_RE.get_or_init(|| {
         Regex::new(&format!(
             r"(func\s+[A-Za-z_][A-Za-z0-9_]*\s*)\(\s*{}\s*\)",
-            regex::escape(GO_ELLIPSIS_PLACEHOLDER)
+            regex::escape(SEMGREP_ELLIPSIS_PLACEHOLDER)
         ))
         .expect("valid Go func ellipsis regex")
     });
@@ -1535,6 +1707,23 @@ fn first_meaningful_node<'a>(
         }
     }
 
+    // Unwrap the synthetic Dart wrapper (`void _() { <pattern> }`) generated by
+    // `prepare_dart_pattern`. Dart's shape differs from Go's: the name lives
+    // inside a `function_signature` child rather than in a `name` field, and the
+    // body is `function_body → block → <stmt>`.
+    if kind == "function_declaration" {
+        if let Some(inner) = unwrap_dart_synthetic_function(node, _source) {
+            return first_meaningful_node(inner, _source);
+        }
+    }
+
+    // Unwrap the synthetic Dart class wrapper (`class _ { <pattern> }`).
+    if kind == "class_declaration" || kind == "class_definition" {
+        if let Some(inner) = unwrap_dart_synthetic_class(node, _source) {
+            return first_meaningful_node(inner, _source);
+        }
+    }
+
     // expression_statement wraps a bare expression
     if kind == "expression_statement" {
         if let Some(child) = node.child(0) {
@@ -1543,6 +1732,47 @@ fn first_meaningful_node<'a>(
     }
 
     Some(node)
+}
+
+/// First statement inside a synthetic `void _() { … }` Dart wrapper, or `None`
+/// when `node` is a user-supplied function (any name other than the wrapper's).
+fn unwrap_dart_synthetic_function<'a>(
+    node: tree_sitter::Node<'a>,
+    source: &str,
+) -> Option<tree_sitter::Node<'a>> {
+    let signature = find_child_of_kind(node, "function_signature")?;
+    let name = find_child_of_kind(signature, "identifier")?;
+    if &source[name.byte_range()] != DART_WRAPPER_NAME {
+        return None;
+    }
+
+    let body = find_child_of_kind(node, "function_body")?;
+    let block = find_child_of_kind(body, "block")?;
+    let mut cursor = block.walk();
+    let first = block.named_children(&mut cursor).next();
+    first
+}
+
+/// First member inside a synthetic `class _ { … }` Dart wrapper.
+fn unwrap_dart_synthetic_class<'a>(
+    node: tree_sitter::Node<'a>,
+    source: &str,
+) -> Option<tree_sitter::Node<'a>> {
+    let name = find_child_of_kind(node, "identifier")?;
+    if &source[name.byte_range()] != DART_WRAPPER_NAME {
+        return None;
+    }
+
+    let body = find_child_of_kind(node, "class_body")?;
+    let mut cursor = body.walk();
+    let member = body.named_children(&mut cursor).next()?;
+    // `class_member` is a thin wrapper around the actual declaration.
+    if member.kind() == "class_member" {
+        let mut inner = member.walk();
+        let nested = member.named_children(&mut inner).next();
+        return nested;
+    }
+    Some(member)
 }
 
 fn selector_kind_for_pattern(node: tree_sitter::Node<'_>, source: &str) -> Option<String> {
@@ -2072,14 +2302,20 @@ fn metavariable_key(text: &str) -> Option<String> {
 }
 
 fn is_ellipsis_pattern(text: &str) -> bool {
-    // Bare `...` (and the Go placeholder). Also treat a parameter-list ellipsis
-    // that tree-sitter folds into an ERROR node carrying the separating comma
-    // (e.g. `", ..."` for `(X, ...)`, or `"..., "` for `(..., X)`) as an ellipsis
-    // — Java's grammar rejects a bare `...` parameter so it surfaces as ERROR.
+    // Bare `...` (and the shared placeholder). Also treat a parameter-list
+    // ellipsis that tree-sitter folds into an ERROR node carrying the separating
+    // comma (e.g. `", ..."` for `(X, ...)`, or `"..., "` for `(..., X)`) as an
+    // ellipsis — Java's grammar rejects a bare `...` parameter so it surfaces as
+    // ERROR.
+    //
+    // A trailing `;` is also stripped: Dart requires a semicolon after an
+    // expression statement, so a statement-position ellipsis reaches here as
+    // `<placeholder>;` (see `dart_substitute_ellipsis`). `...;` and `...` mean
+    // the same thing in every C-family grammar, so this is safe generally.
     let t = text
         .trim()
-        .trim_matches(|c: char| c == ',' || c.is_whitespace());
-    matches!(t, "..." | GO_ELLIPSIS_PLACEHOLDER)
+        .trim_matches(|c: char| c == ',' || c == ';' || c.is_whitespace());
+    matches!(t, "..." | SEMGREP_ELLIPSIS_PLACEHOLDER)
 }
 
 /// Recognise an ellipsis-capture metavariable like `$...BODY` (Semgrep's
@@ -5547,6 +5783,132 @@ rules:
         assert!(
             !findings.is_empty(),
             "pattern-regex print\\( must match in Dart"
+        );
+    }
+
+    /// Compile a single `languages: [dart]` AST `pattern:` and run it over `source`.
+    #[cfg(test)]
+    fn dart_pattern_findings(pattern: &str, source: &str) -> Vec<crate::Finding> {
+        use crate::engine::parser::parse_path;
+        use std::path::Path;
+
+        let yaml = format!(
+            "rules:\n  - id: dart-under-test\n    languages: [dart]\n    message: hit\n    severity: WARNING\n    pattern: |\n{}\n",
+            pattern
+                .lines()
+                .map(|line| format!("      {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let rules = parse_semgrep_str(&yaml, "dart.yml").expect("dart AST rule must load");
+        assert_eq!(rules.len(), 1, "expected exactly one compiled Dart rule");
+
+        let tree =
+            parse_path(source, Language::Dart, Path::new("main.dart")).expect("Dart must parse");
+        assert!(
+            !tree.root_node().has_error(),
+            "Dart fixture must parse without errors"
+        );
+        rules[0].check(source, &tree)
+    }
+
+    /// A bare Dart call pattern must match a call expression.
+    ///
+    /// Regression test for the silent-mismatch bug: `print(x);` parses at Dart
+    /// top level as an `external_function_declaration` with **no parse error**,
+    /// so the `has_error()`-based wrapping heuristic never fired and the pattern
+    /// compiled to a declaration that could never match a `call_expression`.
+    /// See `prepare_dart_pattern`.
+    #[test]
+    fn dart_call_pattern_matches() {
+        let source = "void main() {\n  print('hello');\n}\n";
+        let findings = dart_pattern_findings("print(...)", source);
+        assert_eq!(findings.len(), 1, "print(...) must match the call");
+        assert_eq!(findings[0].line, 2);
+    }
+
+    /// `...` inside an argument list is a hard parse error in Dart (its spread
+    /// operator is only legal in collection literals), and a metavariable
+    /// argument must still bind. Covers `dart_substitute_ellipsis`.
+    #[test]
+    fn dart_metavariable_and_argument_ellipsis_match() {
+        let source = "void main() {\n  Process.run('sh', ['-c', 'echo hi']);\n}\n";
+        let findings = dart_pattern_findings("Process.run($CMD, ...)", source);
+        assert_eq!(findings.len(), 1, "Process.run($CMD, ...) must match");
+        assert_eq!(findings[0].line, 2);
+    }
+
+    /// A metavariable receiver with a method call — the shape most registry
+    /// rules use.
+    #[test]
+    fn dart_receiver_metavariable_pattern_matches() {
+        let source = "void main() {\n  db.rawQuery('SELECT 1');\n}\n";
+        let findings = dart_pattern_findings("$DB.rawQuery(...)", source);
+        assert_eq!(findings.len(), 1, "$DB.rawQuery(...) must match");
+    }
+
+    /// Statement-position `...` needs a synthesized `;` to parse in Dart, and
+    /// must still be recognised as an ellipsis afterwards
+    /// (see `is_ellipsis_pattern`).
+    #[test]
+    fn dart_block_ellipsis_matches_across_statements() {
+        let source = "void main() {\n  var x = 1;\n  helper();\n  print(x);\n}\n";
+        let findings = dart_pattern_findings("var $V = 1;\n...\nprint($V);", source);
+        assert_eq!(
+            findings.len(),
+            1,
+            "statement-sequence ellipsis must span intervening statements"
+        );
+    }
+
+    /// A genuine top-level declaration pattern must NOT be wrapped, and must
+    /// still match.
+    #[test]
+    fn dart_top_level_declaration_pattern_still_matches() {
+        let source = "void main() {\n  print('x');\n}\n";
+        let findings = dart_pattern_findings("void main() {\n  ...\n}", source);
+        assert_eq!(findings.len(), 1, "top-level function pattern must match");
+        assert_eq!(findings[0].line, 1);
+    }
+
+    /// A pattern that does not appear must not match — guards against the
+    /// wrapping change making everything match everything.
+    #[test]
+    fn dart_pattern_does_not_over_match() {
+        let source = "void main() {\n  print('hello');\n}\n";
+        let findings = dart_pattern_findings("Process.run($CMD, ...)", source);
+        assert!(
+            findings.is_empty(),
+            "unrelated pattern must not match, got {findings:?}"
+        );
+    }
+
+    /// `"..."` is Semgrep's match-any-string pattern; the Dart ellipsis
+    /// substitution must not rewrite it into the placeholder identifier.
+    #[test]
+    fn dart_ellipsis_substitution_preserves_string_literals() {
+        let prepared = dart_substitute_ellipsis("foo(\"...\")");
+        assert_eq!(
+            prepared, "foo(\"...\")",
+            "string-literal ellipsis must survive substitution"
+        );
+    }
+
+    /// Argument-position ellipsis gets no `;`; statement-position does.
+    #[test]
+    fn dart_ellipsis_substitution_is_position_aware() {
+        assert_eq!(
+            dart_substitute_ellipsis("print(...)"),
+            format!("print({SEMGREP_ELLIPSIS_PLACEHOLDER})")
+        );
+        assert_eq!(
+            dart_substitute_ellipsis("..."),
+            format!("{SEMGREP_ELLIPSIS_PLACEHOLDER};")
+        );
+        // Already terminated — no double semicolon.
+        assert_eq!(
+            dart_substitute_ellipsis("...;"),
+            format!("{SEMGREP_ELLIPSIS_PLACEHOLDER};")
         );
     }
 
