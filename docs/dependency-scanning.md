@@ -17,6 +17,17 @@ Supported manifests:
 - `requirements.txt` (`PyPI`, exact `==` pins only)
 - `poetry.lock` (`PyPI`)
 - `Pipfile.lock` (`PyPI`)
+- `maven_install.json` / `*_install.json` (`Maven`, Bazel rules_jvm_external
+  pinned lockfiles, current and legacy `dependency_tree` formats)
+- `MODULE.bazel`, `WORKSPACE`, `WORKSPACE.bazel`, `WORKSPACE.bzlmod` (`Maven`,
+  `group:artifact:version` coordinates in `maven_install(artifacts = [...])` /
+  `maven.install(artifacts = [...])` plus `maven.artifact(...)` declarations)
+
+Bazel Java dependencies match OSV `Maven` advisories using Maven version
+ordering (`ComparableVersion` semantics: qualifier ranking, `1.0.0` == `1`,
+`2.9.10.1` > `2.9.10`). Pin dependencies with `bazel run @maven//:pin` where
+possible — the lockfile records the full transitive closure, while WORKSPACE
+and MODULE.bazel scanning only sees directly declared artifacts.
 
 `foxguard sca` runs dependency vulnerability scanning only. `foxguard --sca`
 adds dependency vulnerability findings to a normal source scan, so existing
