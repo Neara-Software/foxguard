@@ -122,6 +122,7 @@ struct OsvVulnerability {
     affected: Vec<OsvAffected>,
     #[serde(default)]
     severity: Vec<OsvSeverity>,
+    withdrawn: Option<String>,
     database_specific: Option<Value>,
 }
 
@@ -1032,6 +1033,12 @@ fn package_purl(ecosystem: &str, name: &str, version: &str) -> String {
 
 fn parse_pinned_requirement(line: &str) -> Option<(String, String)> {
     let trimmed = line.trim();
+    // pip-compile/uv hash-locked output continues each requirement across
+    // lines with a trailing backslash (`mypkg==2.20.0 \`); drop it so the
+    // version doesn't come out as "2.20.0 \".
+    let trimmed = trimmed
+        .strip_suffix('\\')
+        .map_or(trimmed, str::trim_end);
     if trimmed.is_empty()
         || trimmed.starts_with('#')
         || trimmed.starts_with('-')
@@ -1145,7 +1152,12 @@ fn query_osv(packages: &[PackageRef]) -> Result<BTreeMap<String, Vec<OsvVulnerab
     let batch: OsvQueryBatchResponse = response.json().map_err(|error| error.to_string())?;
     let mut entries = BTreeMap::new();
     for (package, result) in packages.iter().zip(batch.results) {
-        entries.insert(package.key(), result.vulns);
+        let vulns = result
+            .vulns
+            .into_iter()
+            .filter(|vuln| vuln.withdrawn.is_none())
+            .collect();
+        entries.insert(package.key(), vulns);
     }
     Ok(entries)
 }
@@ -1250,9 +1262,12 @@ fn match_local_advisories(
 }
 
 fn matches_advisory(package: &PackageRef, vuln: &OsvVulnerability) -> bool {
-    vuln.affected.iter().any(|affected| {
-        affected_package_matches(package, affected) && affected_version_matches(package, affected)
-    })
+    // Withdrawn OSV records are retracted advisories; never report them.
+    vuln.withdrawn.is_none()
+        && vuln.affected.iter().any(|affected| {
+            affected_package_matches(package, affected)
+                && affected_version_matches(package, affected)
+        })
 }
 
 fn affected_package_matches(package: &PackageRef, affected: &OsvAffected) -> bool {
@@ -1303,6 +1318,15 @@ fn version_matches(package: &PackageRef, advisory_version: &str) -> bool {
 }
 
 fn version_in_range(package: &PackageRef, range: &OsvRange) -> bool {
+    // Fail closed on an unparseable package version: `introduced: "0"` marks
+    // the package vulnerable without consulting its version, and only a
+    // successful `fixed`/`last_affected` comparison can clear that. If the
+    // package's own version can't be parsed, every comparison returns None
+    // and the range would match unconditionally.
+    if package_version_unparseable(package, range.range_type.as_deref()) {
+        return false;
+    }
+
     if !version_before_limits(package, range) {
         return false;
     }
@@ -1333,6 +1357,22 @@ fn version_in_range(package: &PackageRef, range: &OsvRange) -> bool {
         }
     }
     vulnerable
+}
+
+/// True when the range's comparison scheme is supported for this package's
+/// ecosystem but the package's own version fails to parse under it. Schemes
+/// that can't compare anything (GIT ranges, unknown ecosystems) return false
+/// so their behavior is unchanged; the probe comparison distinguishes "this
+/// version is malformed" from "this scheme never compares".
+fn package_version_unparseable(package: &PackageRef, range_type: Option<&str>) -> bool {
+    compare_versions(
+        &package.ecosystem,
+        range_type,
+        &package.version,
+        &package.version,
+    )
+    .is_none()
+        && compare_versions(&package.ecosystem, range_type, "1.0.0", "1.0.0").is_some()
 }
 
 fn version_before_limits(package: &PackageRef, range: &OsvRange) -> bool {
@@ -1958,6 +1998,94 @@ mod tests {
         };
 
         assert!(!affected_version_matches(&package, &affected));
+    }
+
+    #[test]
+    fn vulnerable_pin_in_hash_locked_file_is_still_reported() {
+        // The continuation fix must not suppress real hits: a pin parsed out
+        // of pip-compile output that falls inside [introduced, fixed) still
+        // matches.
+        let source = "mypkg==0.14.0 \\\n    --hash=sha256:aaaa \\\n    --hash=sha256:bbbb\n";
+        let packages = parse_requirements_txt(source, Path::new("requirements.txt"));
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].version, "0.14.0");
+
+        let affected = OsvAffected {
+            package: Some(OsvPackage {
+                name: Some("mypkg".to_string()),
+                ecosystem: Some("PyPI".to_string()),
+                purl: None,
+            }),
+            ranges: vec![OsvRange {
+                range_type: Some("ECOSYSTEM".to_string()),
+                events: vec![
+                    OsvEvent {
+                        introduced: Some("0".to_string()),
+                        ..OsvEvent::default()
+                    },
+                    OsvEvent {
+                        fixed: Some("0.16.0".to_string()),
+                        ..OsvEvent::default()
+                    },
+                ],
+            }],
+            ..OsvAffected::default()
+        };
+        let vuln = OsvVulnerability {
+            id: "GHSA-test-0001".to_string(),
+            affected: vec![affected.clone()],
+            ..OsvVulnerability::default()
+        };
+
+        assert!(affected_version_matches(&packages[0], &affected));
+        assert!(matches_advisory(&packages[0], &vuln));
+    }
+
+    #[test]
+    fn withdrawn_advisory_is_not_reported() {
+        let package = package_ref(
+            "PyPI",
+            "mypkg",
+            "0.14.0",
+            "mypkg==0.14.0\n",
+            Path::new("requirements.txt"),
+            0,
+            14,
+        );
+        let vuln = OsvVulnerability {
+            id: "GHSA-test-0002".to_string(),
+            affected: vec![OsvAffected {
+                package: Some(OsvPackage {
+                    name: Some("mypkg".to_string()),
+                    ecosystem: Some("PyPI".to_string()),
+                    purl: None,
+                }),
+                ranges: vec![OsvRange {
+                    range_type: Some("ECOSYSTEM".to_string()),
+                    events: vec![
+                        OsvEvent {
+                            introduced: Some("0".to_string()),
+                            ..OsvEvent::default()
+                        },
+                        OsvEvent {
+                            fixed: Some("0.16.0".to_string()),
+                            ..OsvEvent::default()
+                        },
+                    ],
+                }],
+                ..OsvAffected::default()
+            }],
+            ..OsvVulnerability::default()
+        };
+
+        // Sanity: the advisory matches while live...
+        assert!(matches_advisory(&package, &vuln));
+        // ...and is skipped once withdrawn.
+        let withdrawn = OsvVulnerability {
+            withdrawn: Some("2024-01-01T00:00:00Z".to_string()),
+            ..vuln
+        };
+        assert!(!matches_advisory(&package, &withdrawn));
     }
 
     #[test]
