@@ -1901,6 +1901,66 @@ mod tests {
     }
 
     #[test]
+    fn requirements_txt_strips_pip_compile_line_continuations() {
+        // pip-compile/uv hash-locked output continues each requirement across
+        // lines with a trailing backslash:
+        //
+        //   mypkg==2.20.0 \
+        //       --hash=sha256:...
+        //
+        // The version must parse as "2.20.0", not "2.20.0 \".
+        let source = "mypkg==2.20.0 \\\n    --hash=sha256:aaaa \\\n    --hash=sha256:bbbb\nother==1.0\n";
+        let packages = parse_requirements_txt(source, Path::new("requirements.txt"));
+        assert_eq!(packages.len(), 2);
+        assert_eq!(packages[0].name, "mypkg");
+        assert_eq!(packages[0].version, "2.20.0");
+        assert_eq!(packages[0].purl, "pkg:pypi/mypkg@2.20.0");
+    }
+
+    #[test]
+    fn unparseable_pin_does_not_match_already_fixed_advisory() {
+        // When a lockfile yields a version PEP 440 can't parse (e.g. the raw
+        // "2.20.0 \" produced by an unstripped line continuation), range
+        // matching must not fail open: `introduced: "0"` sets vulnerable=true
+        // without consulting the package version, and the `fixed` event's
+        // comparison returns None on the malformed version, so every advisory
+        // for the package name matches — including ones fixed long before the
+        // pin.
+        let package = package_ref(
+            "PyPI",
+            "mypkg",
+            "2.20.0 \\",
+            "mypkg==2.20.0 \\\n",
+            Path::new("requirements.txt"),
+            0,
+            15,
+        );
+        let affected = OsvAffected {
+            package: Some(OsvPackage {
+                name: Some("mypkg".to_string()),
+                ecosystem: Some("PyPI".to_string()),
+                purl: None,
+            }),
+            ranges: vec![OsvRange {
+                range_type: Some("ECOSYSTEM".to_string()),
+                events: vec![
+                    OsvEvent {
+                        introduced: Some("0".to_string()),
+                        ..OsvEvent::default()
+                    },
+                    OsvEvent {
+                        fixed: Some("1.0.0".to_string()),
+                        ..OsvEvent::default()
+                    },
+                ],
+            }],
+            ..OsvAffected::default()
+        };
+
+        assert!(!affected_version_matches(&package, &affected));
+    }
+
+    #[test]
     fn parses_yarn_classic_and_berry_lockfiles() {
         // Classic v1: one package per block; scoped names keep their leading '@', and the
         // grouped descriptors / nested `dependencies` lines must not spawn extra packages.
