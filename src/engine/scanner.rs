@@ -407,7 +407,8 @@ fn detect_config_language(path: &Path) -> Option<Language> {
         "httpd.conf" | "apache2.conf" => return Some(Language::ApacheConf),
         "haproxy.cfg" => return Some(Language::HAProxyConf),
         "Cargo.lock" | "requirements.txt" | "poetry.lock" | "Pipfile.lock" | "pnpm-lock.yaml"
-        | "package-lock.json" => return Some(Language::Manifest),
+        | "shrinkwrap.yaml" | "package-lock.json" | "yarn.lock" | "bun.lock"
+        | "npm-shrinkwrap.json" => return Some(Language::Manifest),
         _ => {}
     }
 
@@ -500,8 +501,15 @@ pub fn scan_directory_with_notices(
     let root_path = Path::new(root);
     let scan_root = scan_root(root_path);
 
-    let (files, stats) = collect_scan_files(root_path, scan_root, excludes);
-    scan_files(scan_root, files, registry, max_file_size, stats)
+    let (files, stats, lockfile_inventory) = collect_scan_files(root_path, scan_root, excludes);
+    scan_files(
+        scan_root,
+        files,
+        registry,
+        max_file_size,
+        stats,
+        lockfile_inventory,
+    )
 }
 
 /// Scan an explicit list of paths.
@@ -534,14 +542,14 @@ pub fn scan_paths_with_root_with_notices(
 ) -> (ScanResult, Vec<String>) {
     let scan_root = scan_root(root);
     let (files, stats) = collect_explicit_scan_files(scan_root, paths, excludes);
-    scan_files(scan_root, files, registry, max_file_size, stats)
+    scan_files(scan_root, files, registry, max_file_size, stats, None)
 }
 
 fn collect_scan_files(
     root_path: &Path,
     scan_root: &Path,
     excludes: Option<&PathExcludeMatcher>,
-) -> (Vec<(PathBuf, Language)>, ScanStats) {
+) -> (Vec<(PathBuf, Language)>, ScanStats, Option<LockfileInventory>) {
     let mut files = Vec::new();
     let mut stats = ScanStats::default();
 
@@ -554,9 +562,12 @@ fn collect_scan_files(
             &mut stats,
             &mut files,
         );
-        return (files, stats);
+        // Single-file scan: no walk, so the missing-lockfile pass has no
+        // sibling information to work with.
+        return (files, stats, None);
     }
 
+    let mut inventory = LockfileInventory::default();
     for entry in WalkBuilder::new(root_path)
         .follow_links(false) // never follow symlinks
         .hidden(true) // skip hidden files
@@ -571,16 +582,12 @@ fn collect_scan_files(
         }
 
         stats.record_discovered();
-        collect_scan_file(
-            entry.into_path(),
-            scan_root,
-            excludes,
-            &mut stats,
-            &mut files,
-        );
+        let path = entry.into_path();
+        inventory.record(&path, scan_root, excludes);
+        collect_scan_file(path, scan_root, excludes, &mut stats, &mut files);
     }
 
-    (files, stats)
+    (files, stats, Some(inventory))
 }
 
 fn collect_explicit_scan_files(
@@ -617,6 +624,239 @@ fn collect_scan_file(
     };
 
     files.push((path, language));
+}
+
+/// Package ecosystems tracked by the missing-lockfile pass.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum LockEcosystem {
+    Npm,
+    Cargo,
+    Pipenv,
+    PyProject,
+    Bundler,
+    Composer,
+    Go,
+}
+
+impl LockEcosystem {
+    /// Lockfile names accepted for this ecosystem, for finding text.
+    fn expected_lockfiles(self) -> &'static str {
+        match self {
+            LockEcosystem::Npm => {
+                "package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, or bun.lock"
+            }
+            LockEcosystem::Cargo => "Cargo.lock",
+            LockEcosystem::Pipenv => "Pipfile.lock",
+            LockEcosystem::PyProject => "poetry.lock, pdm.lock, or uv.lock",
+            LockEcosystem::Bundler => "Gemfile.lock",
+            LockEcosystem::Composer => "composer.lock",
+            LockEcosystem::Go => "go.sum",
+        }
+    }
+
+    fn fix_suggestion(self) -> &'static str {
+        match self {
+            LockEcosystem::Npm => {
+                "Generate and commit a lockfile (e.g. `npm install --package-lock-only`)"
+            }
+            LockEcosystem::Cargo => "Run `cargo generate-lockfile` and commit Cargo.lock",
+            LockEcosystem::Pipenv => "Run `pipenv lock` and commit Pipfile.lock",
+            LockEcosystem::PyProject => {
+                "Generate and commit a lockfile (e.g. `poetry lock`, `pdm lock`, or `uv lock`)"
+            }
+            LockEcosystem::Bundler => "Run `bundle lock` and commit Gemfile.lock",
+            LockEcosystem::Composer => "Run `composer update --lock` and commit composer.lock",
+            LockEcosystem::Go => "Run `go mod tidy` and commit go.sum",
+        }
+    }
+}
+
+fn manifest_ecosystem(filename: &str) -> Option<LockEcosystem> {
+    match filename {
+        "package.json" => Some(LockEcosystem::Npm),
+        "Cargo.toml" => Some(LockEcosystem::Cargo),
+        "Pipfile" => Some(LockEcosystem::Pipenv),
+        "pyproject.toml" => Some(LockEcosystem::PyProject),
+        "Gemfile" | "gems.rb" => Some(LockEcosystem::Bundler),
+        "composer.json" => Some(LockEcosystem::Composer),
+        "go.mod" => Some(LockEcosystem::Go),
+        _ => None,
+    }
+}
+
+fn lockfile_ecosystem(filename: &str) -> Option<LockEcosystem> {
+    match filename {
+        "package-lock.json" | "npm-shrinkwrap.json" | "yarn.lock" | "pnpm-lock.yaml"
+        | "shrinkwrap.yaml" | "bun.lock" | "bun.lockb" => Some(LockEcosystem::Npm),
+        "Cargo.lock" => Some(LockEcosystem::Cargo),
+        "Pipfile.lock" => Some(LockEcosystem::Pipenv),
+        "poetry.lock" | "pdm.lock" | "uv.lock" => Some(LockEcosystem::PyProject),
+        "Gemfile.lock" | "gems.locked" => Some(LockEcosystem::Bundler),
+        "composer.lock" => Some(LockEcosystem::Composer),
+        "go.sum" => Some(LockEcosystem::Go),
+        _ => None,
+    }
+}
+
+/// Manifest and lockfile paths observed during a full directory walk.
+///
+/// Feeds the `manifest/missing-lockfile` whole-scan pass. Built only for
+/// directory walks: because the walk respects `.gitignore`, a lockfile that
+/// exists on disk but is gitignored is treated as not committed. Explicit-path
+/// scans (diff mode) and single-file scans skip the pass entirely — there a
+/// missing lockfile cannot be distinguished from an unchanged one.
+#[derive(Default)]
+struct LockfileInventory {
+    manifests: Vec<(PathBuf, LockEcosystem)>,
+    /// Directories that contain at least one lockfile, per ecosystem.
+    lock_dirs: HashSet<(LockEcosystem, PathBuf)>,
+}
+
+impl LockfileInventory {
+    fn record(
+        &mut self,
+        path: &Path,
+        scan_root: &Path,
+        excludes: Option<&PathExcludeMatcher>,
+    ) {
+        let Some(filename) = path.file_name().and_then(|f| f.to_str()) else {
+            return;
+        };
+        // Lockfiles are recorded even when excluded from scanning — an
+        // excluded lockfile is still committed and still pins installs.
+        if let Some(eco) = lockfile_ecosystem(filename) {
+            if let Some(dir) = path.parent() {
+                self.lock_dirs.insert((eco, dir.to_path_buf()));
+            }
+        }
+        if let Some(eco) = manifest_ecosystem(filename) {
+            if is_noise_path(path)
+                || excludes.is_some_and(|matcher| {
+                    matcher.is_excluded(&relative_scan_path(scan_root, path))
+                })
+            {
+                return;
+            }
+            self.manifests.push((path.to_path_buf(), eco));
+        }
+    }
+}
+
+/// Skip the dependency-declaration content check for manifests larger than
+/// this — no hand-written manifest is this big.
+const MAX_MANIFEST_GATE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Content gate for the missing-lockfile pass: does this manifest actually
+/// declare dependencies (or, for pyproject.toml, use a locking tool)? Keeps
+/// dependency-free manifests — an empty package.json, a Cargo.toml with no
+/// deps, a setuptools-only pyproject.toml — from firing.
+fn manifest_declares_dependencies(eco: LockEcosystem, source: &str) -> bool {
+    match eco {
+        LockEcosystem::Npm => {
+            let Ok(serde_json::Value::Object(obj)) = serde_json::from_str(source) else {
+                return false;
+            };
+            ["dependencies", "devDependencies", "optionalDependencies"]
+                .iter()
+                .any(|key| {
+                    obj.get(*key)
+                        .and_then(|v| v.as_object())
+                        .is_some_and(|deps| !deps.is_empty())
+                })
+        }
+        // `dependencies]` catches [dependencies], [dev-dependencies],
+        // [build-dependencies], [target.<cfg>.dependencies], and
+        // [workspace.dependencies]; a virtual workspace root with no deps of
+        // its own still owns the workspace lockfile, hence `[workspace`.
+        LockEcosystem::Cargo => source.contains("dependencies]") || source.contains("[workspace"),
+        LockEcosystem::Pipenv => source.contains("[packages") || source.contains("[dev-packages"),
+        // Only these tools lock from pyproject.toml; a setuptools/hatch
+        // project has no lockfile to expect.
+        LockEcosystem::PyProject => {
+            source.contains("[tool.poetry")
+                || source.contains("[tool.pdm")
+                || source.contains("[tool.uv")
+        }
+        LockEcosystem::Bundler => source
+            .lines()
+            .any(|line| line.trim_start().starts_with("gem ")),
+        LockEcosystem::Composer => {
+            let Ok(serde_json::Value::Object(obj)) = serde_json::from_str(source) else {
+                return false;
+            };
+            ["require", "require-dev"].iter().any(|key| {
+                obj.get(*key)
+                    .and_then(|v| v.as_object())
+                    .is_some_and(|deps| !deps.is_empty())
+            })
+        }
+        LockEcosystem::Go => source
+            .lines()
+            .any(|line| line.trim_start().starts_with("require")),
+    }
+}
+
+/// Whole-scan pass for `manifest/missing-lockfile`: flag each manifest that
+/// declares dependencies but has no matching lockfile in its own directory or
+/// any ancestor within the scan root (workspace lockfiles live at the root).
+fn missing_lockfile_findings(
+    scan_root: &Path,
+    inventory: &LockfileInventory,
+    registry: &RuleRegistry,
+) -> Vec<Finding> {
+    let Some(rule) = registry
+        .rules_for_language(Language::Manifest)
+        .into_iter()
+        .find(|rule| rule.id() == crate::rules::manifest::MISSING_LOCKFILE_RULE_ID)
+    else {
+        return Vec::new();
+    };
+
+    let mut findings = Vec::new();
+    for (path, eco) in &inventory.manifests {
+        let has_lock = path
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(scan_root))
+            .any(|dir| inventory.lock_dirs.contains(&(*eco, dir.to_path_buf())));
+        if has_lock {
+            continue;
+        }
+        let Ok(metadata) = std::fs::metadata(path) else {
+            continue;
+        };
+        if metadata.len() > MAX_MANIFEST_GATE_BYTES {
+            continue;
+        }
+        let Ok(source) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        if !manifest_declares_dependencies(*eco, &source) {
+            continue;
+        }
+
+        let filename = path.file_name().and_then(|f| f.to_str()).unwrap_or("");
+        let description = format!(
+            "Dependency manifest `{}` declares dependencies but has no lockfile \
+             committed alongside it (expected {})",
+            filename,
+            eco.expected_lockfiles()
+        );
+        let mut finding = crate::rules::common::make_finding_from_offsets(
+            rule.id(),
+            rule.severity(),
+            rule.cwe(),
+            &description,
+            &source,
+            0,
+            0,
+        );
+        finding.file = path.display().to_string();
+        finding.tags = vec!["SCA".to_string()];
+        finding.fix_suggestion = Some(eco.fix_suggestion().to_string());
+        findings.push(finding);
+    }
+    findings
 }
 
 /// Check if a file path is in a directory that typically contains
@@ -890,6 +1130,7 @@ fn scan_files(
     registry: &RuleRegistry,
     max_file_size: u64,
     mut stats: ScanStats,
+    lockfile_inventory: Option<LockfileInventory>,
 ) -> (ScanResult, Vec<String>) {
     let start = Instant::now();
     let warnings = Mutex::new(Vec::new());
@@ -2593,6 +2834,10 @@ fn scan_files(
         results.extend(outcome.findings);
     }
 
+    if let Some(inventory) = &lockfile_inventory {
+        results.extend(missing_lockfile_findings(scan_root, inventory, registry));
+    }
+
     results.sort_by(|a, b| {
         a.file
             .cmp(&b.file)
@@ -2930,6 +3175,146 @@ mod tests {
             detect_language(Path::new("Bindings.hsc")),
             Some(Language::Haskell)
         );
+    }
+
+    #[test]
+    fn lockfile_filename_detection() {
+        for name in [
+            "Cargo.lock",
+            "requirements.txt",
+            "poetry.lock",
+            "Pipfile.lock",
+            "pnpm-lock.yaml",
+            "shrinkwrap.yaml",
+            "package-lock.json",
+            "yarn.lock",
+            "bun.lock",
+            "npm-shrinkwrap.json",
+        ] {
+            assert_eq!(
+                detect_language(Path::new(name)),
+                Some(Language::Manifest),
+                "'{name}' should be detected as a manifest"
+            );
+        }
+    }
+
+    fn missing_lockfile_registry() -> RuleRegistry {
+        let mut registry = RuleRegistry::empty();
+        registry.register(Box::new(crate::rules::manifest::ManifestMissingLockfile));
+        registry
+    }
+
+    fn missing_lockfile_scan(root: &Path) -> Vec<Finding> {
+        let registry = missing_lockfile_registry();
+        let (result, _) = scan_directory_with_notices(
+            root.to_str().expect("non-utf8 path"),
+            &registry,
+            1_048_576,
+            None,
+        );
+        result
+            .findings
+            .into_iter()
+            .filter(|f| f.rule_id == crate::rules::manifest::MISSING_LOCKFILE_RULE_ID)
+            .collect()
+    }
+
+    const PACKAGE_JSON_WITH_DEPS: &str = r#"{"name":"app","dependencies":{"left-pad":"^1.0.0"}}"#;
+
+    #[test]
+    fn missing_lockfile_flags_npm_manifest_without_lock() {
+        let repo = tempfile::tempdir().expect("temp dir");
+        std::fs::write(repo.path().join("package.json"), PACKAGE_JSON_WITH_DEPS).unwrap();
+
+        let findings = missing_lockfile_scan(repo.path());
+        assert_eq!(findings.len(), 1, "expected one finding: {findings:#?}");
+        assert!(findings[0].file.ends_with("package.json"));
+        assert!(findings[0].description.contains("yarn.lock"));
+    }
+
+    #[test]
+    fn missing_lockfile_satisfied_by_any_npm_lockfile() {
+        for lock in [
+            "package-lock.json",
+            "npm-shrinkwrap.json",
+            "yarn.lock",
+            "pnpm-lock.yaml",
+            "bun.lock",
+        ] {
+            let repo = tempfile::tempdir().expect("temp dir");
+            std::fs::write(repo.path().join("package.json"), PACKAGE_JSON_WITH_DEPS).unwrap();
+            std::fs::write(repo.path().join(lock), "\n").unwrap();
+
+            let findings = missing_lockfile_scan(repo.path());
+            assert!(
+                findings.is_empty(),
+                "'{lock}' should satisfy package.json: {findings:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_lockfile_satisfied_by_workspace_root_lock() {
+        let repo = tempfile::tempdir().expect("temp dir");
+        std::fs::write(repo.path().join("pnpm-lock.yaml"), "\n").unwrap();
+        let member = repo.path().join("packages").join("app");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(member.join("package.json"), PACKAGE_JSON_WITH_DEPS).unwrap();
+
+        let findings = missing_lockfile_scan(repo.path());
+        assert!(findings.is_empty(), "workspace root lockfile should satisfy member: {findings:#?}");
+    }
+
+    #[test]
+    fn missing_lockfile_skips_manifest_without_dependencies() {
+        let repo = tempfile::tempdir().expect("temp dir");
+        std::fs::write(repo.path().join("package.json"), r#"{"name":"empty"}"#).unwrap();
+
+        let findings = missing_lockfile_scan(repo.path());
+        assert!(findings.is_empty(), "no deps declared: {findings:#?}");
+    }
+
+    #[test]
+    fn missing_lockfile_does_not_cross_ecosystems() {
+        let repo = tempfile::tempdir().expect("temp dir");
+        std::fs::write(repo.path().join("package.json"), PACKAGE_JSON_WITH_DEPS).unwrap();
+        // A Cargo lockfile must not satisfy an npm manifest.
+        std::fs::write(repo.path().join("Cargo.lock"), "\n").unwrap();
+
+        let findings = missing_lockfile_scan(repo.path());
+        assert_eq!(findings.len(), 1, "Cargo.lock must not satisfy package.json: {findings:#?}");
+    }
+
+    #[test]
+    fn missing_lockfile_flags_cargo_manifest_without_lock() {
+        let repo = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            repo.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\n\n[dependencies]\nserde = \"1\"\n",
+        )
+        .unwrap();
+
+        let findings = missing_lockfile_scan(repo.path());
+        assert_eq!(findings.len(), 1, "expected one finding: {findings:#?}");
+        assert!(findings[0].file.ends_with("Cargo.toml"));
+
+        std::fs::write(repo.path().join("Cargo.lock"), "\n").unwrap();
+        let findings = missing_lockfile_scan(repo.path());
+        assert!(findings.is_empty(), "Cargo.lock should satisfy: {findings:#?}");
+    }
+
+    #[test]
+    fn missing_lockfile_skips_explicit_path_scans() {
+        let repo = tempfile::tempdir().expect("temp dir");
+        let manifest = repo.path().join("package.json");
+        std::fs::write(&manifest, PACKAGE_JSON_WITH_DEPS).unwrap();
+
+        // Diff-mode scans pass an explicit file list; the lockfile may simply
+        // not be part of the changed set, so the pass must not run.
+        let registry = missing_lockfile_registry();
+        let result = scan_paths_with_root(repo.path(), &[manifest], &registry, 1_048_576, None);
+        assert!(result.findings.is_empty(), "{:#?}", result.findings);
     }
 
     #[test]

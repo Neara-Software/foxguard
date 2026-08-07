@@ -297,6 +297,7 @@ const dockerfileRules: Rule[] = [
 const manifestRules: Rule[] = [
   { id: 'manifest/cargo-pq-ready-dep', cwe: '', desc: 'Manifest declares a post-quantum cryptographic dependency (ML-KEM, ML-DSA, SLH-DSA, FN-DSA, HQC, or liboqs)', severity: 'low' },
   { id: 'manifest/cargo-pq-vulnerable-dep', cwe: 'CWE-327', desc: 'Dependency uses quantum-vulnerable cryptographic algorithm (dev-dependencies not distinguished)', severity: 'high' },
+  { id: 'manifest/missing-lockfile', cwe: 'CWE-829', desc: 'Dependency manifest has no lockfile committed alongside it, so installs resolve floating version ranges', severity: 'medium' },
   { id: 'manifest/npm-pq-vulnerable-dep', cwe: 'CWE-327', desc: 'Dependency uses quantum-vulnerable cryptographic algorithm', severity: 'high' },
   { id: 'manifest/osv-vulnerable-dep', cwe: 'CWE-937', desc: 'Dependency is affected by a known OSV vulnerability', severity: 'high' },
   { id: 'manifest/pip-pq-ready-dep', cwe: '', desc: 'Manifest declares a post-quantum cryptographic dependency (ML-KEM, ML-DSA, SLH-DSA, FN-DSA, HQC, or liboqs)', severity: 'low' },

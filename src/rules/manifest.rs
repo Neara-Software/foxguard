@@ -20,6 +20,30 @@ const MANIFEST_PQ_DEADLINE: &str = "2033";
 const OSV_SCA_CWE: &str = "CWE-937";
 const OSV_SCA_DESC: &str = "Dependency is affected by a known OSV vulnerability";
 
+pub const MISSING_LOCKFILE_RULE_ID: &str = "manifest/missing-lockfile";
+const MISSING_LOCKFILE_CWE: &str = "CWE-829";
+const MISSING_LOCKFILE_DESC: &str =
+    "Dependency manifest has no lockfile committed alongside it, so installs resolve floating version ranges";
+
+pub struct ManifestMissingLockfile;
+
+impl_rule! {
+    ManifestMissingLockfile,
+    id = MISSING_LOCKFILE_RULE_ID,
+    severity = Severity::Medium,
+    cwe = Some(MISSING_LOCKFILE_CWE),
+    description = MISSING_LOCKFILE_DESC,
+    language = Language::Manifest,
+    fn check(_self, _source, _tree) {
+        // Emitted by the scanner's whole-scan lockfile pass (see
+        // `engine::scanner::missing_lockfile_findings`), which needs the
+        // full walked file set to know whether a lockfile exists next to
+        // (or above) each manifest. The registered rule keeps metadata,
+        // severity overrides, and rule inventory stable.
+        Vec::new()
+    }
+}
+
 pub struct OsvVulnerableDependency;
 
 impl_rule! {

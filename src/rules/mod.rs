@@ -793,6 +793,7 @@ impl RuleRegistry {
                 config::HAProxyPqVulnerableTls,
                 config::DockerfileInsecureTlsEnv,
                 manifest::OsvVulnerableDependency,
+                manifest::ManifestMissingLockfile,
                 manifest::CargoLockPqCrypto,
                 manifest::RequirementsTxtPqCrypto,
                 manifest::PoetryLockPqCrypto,
