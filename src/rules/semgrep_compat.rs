@@ -1517,14 +1517,16 @@ fn first_meaningful_node<'a>(
             if &_source[name.byte_range()] == "_" {
                 if let Some(body) = node.child_by_field_name("body") {
                     let mut cursor = body.walk();
-                    let stmts: Vec<_> = body.named_children(&mut cursor).collect();
                     // `func _() { <stmt> }` → drill into the first
                     // statement_list child, then into its first statement.
-                    if let Some(first) = stmts.into_iter().next() {
+                    // Bound via `let` so the borrowing iterator temporary is
+                    // dropped before the cursor it borrows.
+                    let first = body.named_children(&mut cursor).next();
+                    if let Some(first) = first {
                         if first.kind() == "statement_list" {
                             let mut c2 = first.walk();
-                            let inner: Vec<_> = first.named_children(&mut c2).collect();
-                            if let Some(stmt) = inner.into_iter().next() {
+                            let stmt = first.named_children(&mut c2).next();
+                            if let Some(stmt) = stmt {
                                 return first_meaningful_node(stmt, _source);
                             }
                         }
