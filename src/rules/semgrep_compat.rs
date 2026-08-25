@@ -1339,26 +1339,6 @@ fn match_pattern_in_tree(
             metavariable_types,
             focus_metavariables,
         } => {
-            // Evaluate `pattern-inside` / `pattern-not-inside` to full matches
-            // (NOT just byte ranges): their metavariable bindings must unify with
-            // the candidate's bindings, so a metavar named the same in both the
-            // main `pattern:` and the `inside`/`not_inside` pattern is forced to
-            // the same source text. See `candidate_is_inside` below. Discarding
-            // the bindings here (keeping only the range) was the historical bug —
-            // a shared metavar matched anything inside the enclosing context.
-            // Each `pattern-inside` / `pattern-not-inside` is evaluated to FULL
-            // matches (not just byte ranges) so its metavariable bindings can
-            // unify with the candidate's — see `candidate_is_inside`.
-            let inside_match_sets: Vec<Vec<MatchRange>> = insides
-                .iter()
-                .map(|inside_pat| match_single_pattern(inside_pat, root, source))
-                .collect();
-
-            let excluded_match_sets: Vec<Vec<MatchRange>> = not_insides
-                .iter()
-                .map(|not_inside_pat| match_single_pattern(not_inside_pat, root, source))
-                .collect();
-
             // Find all positive matches
             let mut candidates: Option<Vec<MatchRange>> = None;
             for pos in positives {
@@ -1370,6 +1350,15 @@ fn match_pattern_in_tree(
             }
 
             let mut results = candidates.unwrap_or_default();
+            // Nothing to filter, and every remaining step only ever shrinks
+            // `results`. Bailing out here skips the `pattern-inside` /
+            // `pattern-not-inside` / negative tree walks entirely, which on a
+            // large corpus are the dominant cost and were previously paid for
+            // every file whether or not the main pattern matched anything.
+            // Mirrors the regex path's early return.
+            if results.is_empty() {
+                return Vec::new();
+            }
 
             // Filter out negative matches
             for neg in negatives {
@@ -1380,14 +1369,34 @@ fn match_pattern_in_tree(
             // `pattern-inside` (AND): keep only candidates enclosed — with
             // unifiable bindings — by EVERY inside pattern. An inside pattern that
             // matched nothing drops all candidates.
-            for inside_matches in &inside_match_sets {
-                results.retain(|r| candidate_is_inside(r, inside_matches));
+            //
+            // Each `pattern-inside` / `pattern-not-inside` is evaluated to FULL
+            // matches (NOT just byte ranges): its metavariable bindings must unify
+            // with the candidate's, so a metavar named the same in both the main
+            // `pattern:` and the `inside`/`not_inside` pattern is forced to the
+            // same source text. See `candidate_is_inside`. Discarding the bindings
+            // here (keeping only the range) was the historical bug — a shared
+            // metavar matched anything inside the enclosing context.
+            //
+            // Evaluated lazily, one pattern at a time, so a set is only walked
+            // while candidates remain: an early inside pattern that eliminates
+            // every candidate means the later walks never happen.
+            for inside_pat in insides {
+                if results.is_empty() {
+                    return Vec::new();
+                }
+                let inside_matches = match_single_pattern(inside_pat, root, source);
+                results.retain(|r| candidate_is_inside(r, &inside_matches));
             }
 
             // `pattern-not-inside`: drop a candidate enclosed — with unifiable
             // bindings — by ANY not-inside pattern; keep the rest.
-            for excluded_matches in &excluded_match_sets {
-                results.retain(|r| !candidate_is_inside(r, excluded_matches));
+            for not_inside_pat in not_insides {
+                if results.is_empty() {
+                    return Vec::new();
+                }
+                let excluded_matches = match_single_pattern(not_inside_pat, root, source);
+                results.retain(|r| !candidate_is_inside(r, &excluded_matches));
             }
 
             for constraint in metavariable_regexes {
