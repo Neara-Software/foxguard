@@ -1670,6 +1670,16 @@ fn match_node(
 
     // ── Non-leaf: kinds must match (approximately) ──
     // Be lenient: if kinds differ, we still try if the structure matches
+    // NOTE: do NOT "optimise" this into `pattern.kind_id() != target.kind_id()`.
+    // `kind_id()` is cheaper (`kind()` costs a strlen plus a full UTF-8
+    // validation per call, and this is the hottest comparison in the matcher),
+    // but the two are NOT equivalent: a single kind *name* can be reachable via
+    // several distinct symbol ids, so id inequality does not imply name
+    // inequality. Observed on real parsed trees: Python `await` {95, 238},
+    // `lambda` {73, 197}, `type` {43, 209}, `yield` {87, 203}, and Java `throws`
+    // {133, 277}. Comparing ids would bail out here for those kinds and silently
+    // drop findings. A sound-and-fast version needs a per-language table mapping
+    // every symbol id to a canonical id for its name, then comparing those.
     if pattern.kind() != target.kind() {
         // Allow some flexibility for expression wrappers
         if pattern.child_count() == 1 {
