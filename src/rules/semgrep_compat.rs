@@ -5,6 +5,7 @@ use crate::{Finding, Language, Severity};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use regex::Regex;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
@@ -1628,11 +1629,12 @@ fn match_node(
     // ── Metavariable: $X matches any node ──
     if let Some(metavar) = metavariable_key(pat_text) {
         let target_text = &target_src[target.byte_range()];
-        if let Some(existing) = bindings.get(&metavar) {
+        if let Some(existing) = bindings.get(metavar.as_ref()) {
             return existing == target_text;
         }
         let start = target.start_position();
         let end = target.end_position();
+        let metavar = metavar.into_owned();
         bindings.insert(metavar.clone(), target_text.to_string());
         binding_ranges.insert(
             metavar,
@@ -1745,7 +1747,7 @@ fn check_split_metavar(
 
     // Case 2: ERROR node that contains the full "$VAR" text
     if first.kind() == "ERROR" {
-        return metavariable_key(first_text);
+        return metavariable_key(first_text).map(Cow::into_owned);
     }
 
     None
@@ -2055,7 +2057,12 @@ fn apply_fix_template(template: &str, bindings: &HashMap<String, String>) -> Str
     .into_owned()
 }
 
-fn metavariable_key(text: &str) -> Option<String> {
+/// Borrows for the common `$NAME` form (the key is the trimmed input itself),
+/// and allocates only for the Go `__foxguard_semgrep_meta_NAME` rewrite, which
+/// synthesises a genuinely different string. Callers that only probe with
+/// `is_some()`/`is_none()`, and the already-bound lookup in `match_node`, then
+/// allocate nothing on the hot path.
+fn metavariable_key(text: &str) -> Option<Cow<'_, str>> {
     let t = text.trim();
     if t.starts_with('$')
         && t.len() > 1
@@ -2063,14 +2070,14 @@ fn metavariable_key(text: &str) -> Option<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
-        return Some(t.to_string());
+        return Some(Cow::Borrowed(t));
     }
 
     t.strip_prefix(GO_METAVAR_PREFIX)
         .filter(|name| {
             !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         })
-        .map(|name| format!("${name}"))
+        .map(|name| Cow::Owned(format!("${name}")))
 }
 
 fn is_ellipsis_pattern(text: &str) -> bool {
