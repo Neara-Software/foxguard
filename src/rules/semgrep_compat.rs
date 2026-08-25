@@ -1797,7 +1797,7 @@ fn match_children_with_ellipsis(
                     run_start,
                     target_children.len(),
                     target_src,
-                    &metavar,
+                    metavar,
                     bindings,
                     binding_ranges,
                 );
@@ -1823,7 +1823,7 @@ fn match_children_with_ellipsis(
                         run_start,
                         ti,
                         target_src,
-                        &metavar,
+                        metavar,
                         bindings,
                         binding_ranges,
                     );
@@ -2091,11 +2091,14 @@ fn is_ellipsis_pattern(text: &str) -> bool {
 /// `$...NAME` is not valid in the target grammars, so tree-sitter parses it into
 /// a small garbled subtree whose *combined node text* is `$...NAME`; we match on
 /// that text rather than the internal structure.
-fn ellipsis_metavariable_key(text: &str) -> Option<String> {
+/// Returns the borrowed `$...NAME` key. `"$..." + rest` reconstructs the
+/// trimmed input exactly, so this needs no allocation — callers that only
+/// probe with `is_some()`/`is_none()` pay nothing.
+fn ellipsis_metavariable_key(text: &str) -> Option<&str> {
     let t = text.trim();
     let rest = t.strip_prefix("$...")?;
     if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        Some(format!("$...{rest}"))
+        Some(t)
     } else {
         None
     }
