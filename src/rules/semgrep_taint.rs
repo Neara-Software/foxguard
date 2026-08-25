@@ -10323,12 +10323,9 @@ fn type_final_segment(type_text: &str) -> &str {
 }
 
 fn is_metavariable(s: &str) -> bool {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some('$') => {}
-        _ => return false,
-    }
-    let rest: String = chars.collect();
+    let Some(rest) = s.strip_prefix('$') else {
+        return false;
+    };
     // Semgrep metavariables are `$` + `[A-Z_][A-Z0-9_]*` — allow trailing digits
     // (e.g. `$ARG1`) while still rejecting lowercase (`$obj`).
     !rest.is_empty()
