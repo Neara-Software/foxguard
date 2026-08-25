@@ -141,13 +141,13 @@ pub fn extract_cross_file_summaries(
         let Some(name_node) = func_node.child_by_field_name("name") else {
             return;
         };
-        let func_name = node_text(name_node, source).to_string();
+        let func_name = node_text(name_node, source);
         let param_names = collect_param_names(func_node, source);
 
         if let Some(summary) =
             extract_cross_file_summary_for_function::<PhpTaintAdapter, CrossFileInfo<'_>>(
                 func_node,
-                &func_name,
+                func_name,
                 &param_names,
                 source,
                 aliases,
@@ -228,13 +228,13 @@ pub fn compose_cross_file_summaries(
         let Some(name_node) = func_node.child_by_field_name("name") else {
             return;
         };
-        let func_name = node_text(name_node, source).to_string();
+        let func_name = node_text(name_node, source);
         let param_names = collect_param_names(func_node, source);
 
         if let Some(summary) =
             extract_cross_file_summary_for_function_cf::<PhpTaintAdapter, CrossFileInfo<'_>>(
                 func_node,
-                &func_name,
+                func_name,
                 &param_names,
                 source,
                 aliases,
