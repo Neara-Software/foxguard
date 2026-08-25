@@ -1701,8 +1701,16 @@ fn receiver_contains_token(text: &str, token: &str) -> bool {
     }
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     for start in 0..=n - m {
-        let window: String = chars[start..start + m].iter().collect();
-        if !window.eq_ignore_ascii_case(token) {
+        // Compare the window against `token` in place: allocating a String per
+        // window position was the hot cost here. Char-wise ASCII-insensitive
+        // comparison is equivalent to `str::eq_ignore_ascii_case` — matching
+        // chars are either identical or ASCII letters differing only in case,
+        // so an all-match implies equal byte lengths.
+        let matches = chars[start..start + m]
+            .iter()
+            .zip(token.chars())
+            .all(|(a, b)| a.eq_ignore_ascii_case(&b));
+        if !matches {
             continue;
         }
         // Left boundary: start of text, non-word char, or camel transition
