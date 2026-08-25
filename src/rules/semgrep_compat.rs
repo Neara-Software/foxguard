@@ -1269,9 +1269,10 @@ fn rewrite_go_semgrep_micro_syntax(source: &str) -> String {
     static METAVARS_RE: OnceLock<Regex> = OnceLock::new();
     let metavars = METAVARS_RE
         .get_or_init(|| Regex::new(r"\$([A-Za-z0-9_]+)").expect("valid metavariable regex"));
+    // `Cow` derefs to `str`, so `str::replace` applies directly — the
+    // intermediate `to_string()` was a whole extra copy of the pattern.
     let rewritten = metavars
         .replace_all(source, format!("{GO_METAVAR_PREFIX}$1"))
-        .to_string()
         .replace("...", GO_ELLIPSIS_PLACEHOLDER);
 
     static FUNC_ELLIPSIS_RE: OnceLock<Regex> = OnceLock::new();
@@ -1283,9 +1284,11 @@ fn rewrite_go_semgrep_micro_syntax(source: &str) -> String {
         .expect("valid Go func ellipsis regex")
     });
 
+    // `into_owned()` reuses the allocation when `replace_all` actually
+    // substituted; `to_string()` copied unconditionally.
     func_ellipsis_params
         .replace_all(&rewritten, "$1()")
-        .to_string()
+        .into_owned()
 }
 
 // ─── Pattern Matching Engine ────────────────────────────────────────────────
