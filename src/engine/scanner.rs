@@ -611,6 +611,11 @@ fn collect_scan_file(
         return;
     }
 
+    if is_noise_path(&path) {
+        stats.record_skipped(ScanSkipReason::Noise);
+        return;
+    }
+
     let Some(language) = detect_language(&path) else {
         stats.record_skipped(ScanSkipReason::Unsupported);
         return;
@@ -621,7 +626,7 @@ fn collect_scan_file(
 
 /// Check if a file path is in a directory that typically contains
 /// test fixtures, vendored code, or generated assets.
-fn is_noise_path(path: &Path) -> bool {
+pub fn is_noise_path(path: &Path) -> bool {
     let path_str = path.to_string_lossy();
     let noise_dirs = [
         "/vendor/",
@@ -632,7 +637,11 @@ fn is_noise_path(path: &Path) -> bool {
         "/__snapshots__/",
         "/dist/",
         "/build/",
+        "/target/",
+        "/out/",
         "/.next/",
+        "/.turbo/",
+        "/.gradle/",
         "/coverage/",
         "/.cache/",
         "/spec/",
@@ -643,6 +652,26 @@ fn is_noise_path(path: &Path) -> bool {
     for dir in &noise_dirs {
         if path_str.contains(dir) {
             return true;
+        }
+    }
+    for component in path.components() {
+        if let std::path::Component::Normal(comp) = component {
+            let s = comp.to_string_lossy();
+            if matches!(
+                s.as_ref(),
+                "node_modules"
+                    | "dist"
+                    | "build"
+                    | "target"
+                    | "out"
+                    | ".next"
+                    | ".turbo"
+                    | ".gradle"
+                    | ".cache"
+                    | "coverage"
+            ) {
+                return true;
+            }
         }
     }
     // Skip .min.js / .min.css files
