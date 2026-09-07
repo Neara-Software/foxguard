@@ -1,5 +1,7 @@
+use crate::engine::is_noise_path;
 use crate::{Finding, Severity};
 use ignore::WalkBuilder;
+use rayon::prelude::*;
 use regex::Regex;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -54,7 +56,7 @@ impl SecretScanConfig {
         }
 
         let relative = normalize_relative_path(relative_path(root, path));
-        let absolute = path.canonicalize().ok();
+        let mut absolute = None;
 
         self.excluded_paths.iter().any(|prefix| {
             if prefix.as_os_str().is_empty() {
@@ -62,9 +64,11 @@ impl SecretScanConfig {
             }
 
             if prefix.is_absolute() {
-                absolute
-                    .as_ref()
-                    .is_some_and(|absolute| absolute == prefix || absolute.starts_with(prefix))
+                if path.starts_with(prefix) {
+                    return true;
+                }
+                let abs = absolute.get_or_insert_with(|| path.canonicalize().ok());
+                abs.as_ref().is_some_and(|a| a == prefix || a.starts_with(prefix))
             } else {
                 let prefix = normalize_relative_path(prefix);
                 relative == prefix || relative.starts_with(&prefix)
@@ -228,81 +232,99 @@ pub fn scan_paths_with_config_and_notices(
     max_file_size: u64,
 ) -> (Vec<Finding>, Vec<String>) {
     let patterns = patterns();
+    let is_explicit_single_file = paths.len() == 1 && paths[0] == root;
+
+    let results: Vec<(Vec<Finding>, Vec<String>)> = paths
+        .par_iter()
+        .map(|path| {
+            let mut file_findings = Vec::new();
+            let mut file_notices = Vec::new();
+
+            if config.should_skip_path(root, path) {
+                return (file_findings, file_notices);
+            }
+
+            if !is_explicit_single_file && is_noise_path(path) {
+                return (file_findings, file_notices);
+            }
+
+            match std::fs::metadata(path) {
+                Ok(m) if m.len() > max_file_size => {
+                    file_notices.push(format!(
+                        "warning: skipping {} ({} bytes exceeds --max-file-size)",
+                        path.display(),
+                        m.len()
+                    ));
+                    return (file_findings, file_notices);
+                }
+                Err(_) => {
+                    file_notices.push(format!(
+                        "warning: skipping {} (cannot read metadata)",
+                        path.display()
+                    ));
+                    return (file_findings, file_notices);
+                }
+                _ => {}
+            }
+
+            let Some(source) = read_scannable_text(path) else {
+                return (file_findings, file_notices);
+            };
+
+            for (line_idx, line) in source.lines().enumerate() {
+                for pattern in patterns {
+                    if config.should_skip_rule(pattern.rule_id) {
+                        continue;
+                    }
+
+                    for matched in pattern.regex.find_iter(line) {
+                        file_findings.push(Finding {
+                            rule_id: pattern.rule_id.to_string(),
+                            severity: pattern.severity,
+                            cwe: pattern.cwe.map(str::to_string),
+                            description: pattern.description.to_string(),
+                            file: path.display().to_string(),
+                            line: line_idx + 1,
+                            column: matched.start() + 1,
+                            end_line: line_idx + 1,
+                            end_column: matched.end() + 1,
+                            snippet: redact_match(line, matched.start(), matched.end()),
+                            source_line: None,
+                            source_description: None,
+                            sink_line: None,
+                            sink_description: None,
+                            fix_suggestion: None,
+                            sink_start_byte: None,
+                            sink_end_byte: None,
+                            confidence: crate::default_confidence(),
+                            taint_hops: None,
+                            tags: vec![],
+                            crypto_algorithm: None,
+                            cnsa2_deadline: None,
+                            dep_name: None,
+                            dep_version: None,
+                            dep_ecosystem: None,
+                            dep_purl: None,
+                            dep_vulnerability_id: None,
+                            dep_fixed_version: None,
+                            dep_source: None,
+                            dep_vulnerability_severity: None,
+                            dep_path: vec![],
+                            crypto_material: None,
+                        });
+                    }
+                }
+            }
+
+            (file_findings, file_notices)
+        })
+        .collect();
+
     let mut findings = Vec::new();
     let mut notices = Vec::new();
-
-    for path in paths {
-        if config.should_skip_path(root, path) {
-            continue;
-        }
-
-        match std::fs::metadata(path) {
-            Ok(m) if m.len() > max_file_size => {
-                notices.push(format!(
-                    "warning: skipping {} ({} bytes exceeds --max-file-size)",
-                    path.display(),
-                    m.len()
-                ));
-                continue;
-            }
-            Err(_) => {
-                notices.push(format!(
-                    "warning: skipping {} (cannot read metadata)",
-                    path.display()
-                ));
-                continue;
-            }
-            _ => {}
-        }
-
-        let Some(source) = read_scannable_text(path) else {
-            continue;
-        };
-
-        for (line_idx, line) in source.lines().enumerate() {
-            for pattern in patterns {
-                if config.should_skip_rule(pattern.rule_id) {
-                    continue;
-                }
-
-                for matched in pattern.regex.find_iter(line) {
-                    findings.push(Finding {
-                        rule_id: pattern.rule_id.to_string(),
-                        severity: pattern.severity,
-                        cwe: pattern.cwe.map(str::to_string),
-                        description: pattern.description.to_string(),
-                        file: path.display().to_string(),
-                        line: line_idx + 1,
-                        column: matched.start() + 1,
-                        end_line: line_idx + 1,
-                        end_column: matched.end() + 1,
-                        snippet: redact_match(line, matched.start(), matched.end()),
-                        source_line: None,
-                        source_description: None,
-                        sink_line: None,
-                        sink_description: None,
-                        fix_suggestion: None,
-                        sink_start_byte: None,
-                        sink_end_byte: None,
-                        confidence: crate::default_confidence(),
-                        taint_hops: None,
-                        tags: vec![],
-                        crypto_algorithm: None,
-                        cnsa2_deadline: None,
-                        dep_name: None,
-                        dep_version: None,
-                        dep_ecosystem: None,
-                        dep_purl: None,
-                        dep_vulnerability_id: None,
-                        dep_fixed_version: None,
-                        dep_source: None,
-                        dep_vulnerability_severity: None,
-                        dep_path: vec![],
-                        crypto_material: None,
-                    });
-                }
-            }
-        }
+    for (f, n) in results {
+        findings.extend(f);
+        notices.extend(n);
     }
 
     findings.sort_by(|a, b| {
@@ -327,9 +349,64 @@ fn normalize_relative_path(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
+fn is_binary_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "wasm"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "ico"
+            | "webp"
+            | "tiff"
+            | "tif"
+            | "bmp"
+            | "pdf"
+            | "zip"
+            | "gz"
+            | "tgz"
+            | "tar"
+            | "bz2"
+            | "xz"
+            | "7z"
+            | "rar"
+            | "bin"
+            | "exe"
+            | "dll"
+            | "so"
+            | "dylib"
+            | "o"
+            | "a"
+            | "class"
+            | "pyc"
+            | "pyo"
+            | "rlib"
+            | "parquet"
+            | "arrow"
+            | "avro"
+            | "jar"
+            | "war"
+            | "iso"
+            | "dmg"
+            | "raw"
+            | "trace"
+            | "symbolsarchive"
+            | "spindex"
+            | "bulkstore"
+    )
+}
+
 fn read_scannable_text(path: &Path) -> Option<String> {
+    if is_binary_extension(path) {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
-    if bytes.contains(&0) {
+    let check_len = bytes.len().min(8192);
+    if bytes[..check_len].contains(&0) || bytes.contains(&0) {
         return None;
     }
     Some(String::from_utf8_lossy(&bytes).into_owned())
