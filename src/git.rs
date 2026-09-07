@@ -34,18 +34,42 @@ pub fn changed_files(scan_root: &Path, selection: ChangeSelection) -> Result<Vec
 
     let repo_root = run_git(git_dir, &["rev-parse", "--show-toplevel"])?;
     let repo_root = PathBuf::from(repo_root.trim());
+    let repo_root = repo_root.canonicalize().unwrap_or(repo_root);
     let scan_root = scan_root
         .canonicalize()
         .map_err(|e| format!("Failed to resolve scan root {}: {}", scan_root.display(), e))?;
 
-    let staged = || {
-        collect_changed_paths(
-            &repo_root,
-            &scan_root,
-            &["diff", "--cached", "--name-only", "--diff-filter=ACMR"],
-        )
+    let pathspec = if scan_root != repo_root {
+        scan_root
+            .strip_prefix(&repo_root)
+            .ok()
+            .and_then(|p| {
+                let s = p.to_string_lossy();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                }
+            })
+    } else {
+        None
     };
-    let unstaged = || collect_unstaged_paths(&repo_root, &scan_root);
+
+    let run_collect = |subcmd: &[&str]| -> Result<Vec<PathBuf>, String> {
+        let mut args: Vec<&str> = subcmd.to_vec();
+        if let Some(ref ps) = pathspec {
+            args.push("--");
+            args.push(ps.as_str());
+        }
+        collect_changed_paths(&repo_root, &scan_root, &args)
+    };
+
+    let staged = || run_collect(&["diff", "--cached", "--name-only", "--diff-filter=ACMR"]);
+    let unstaged = || -> Result<Vec<PathBuf>, String> {
+        let mut paths = run_collect(&["diff", "--name-only", "--diff-filter=ACMR"])?;
+        paths.extend(run_collect(&["ls-files", "--others", "--exclude-standard"])?);
+        Ok(paths)
+    };
 
     let paths = match selection {
         ChangeSelection::Legacy => {
@@ -61,35 +85,16 @@ pub fn changed_files(scan_root: &Path, selection: ChangeSelection) -> Result<Vec
         ChangeSelection::All => {
             let mut paths = staged()?;
             paths.extend(unstaged()?);
-            dedupe_paths(paths)
+            paths
         }
     };
 
-    Ok(paths)
-}
-
-fn collect_unstaged_paths(repo_root: &Path, scan_root: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut paths = collect_changed_paths(
-        repo_root,
-        scan_root,
-        &["diff", "--name-only", "--diff-filter=ACMR"],
-    )?;
-    paths.extend(collect_changed_paths(
-        repo_root,
-        scan_root,
-        &["ls-files", "--others", "--exclude-standard"],
-    )?);
     Ok(dedupe_paths(paths))
 }
 
 fn dedupe_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut unique = HashSet::new();
-    for path in paths {
-        if !unique.contains(&path) {
-            unique.insert(path);
-        }
-    }
-    unique.into_iter().collect()
+    let mut seen = HashSet::new();
+    paths.into_iter().filter(|p| seen.insert(p.clone())).collect()
 }
 
 fn collect_changed_paths(
@@ -105,18 +110,20 @@ fn collect_changed_paths(
         .map(str::trim)
         .filter(|line| !line.is_empty())
     {
+        if crate::engine::is_noise_path(Path::new(line)) {
+            continue;
+        }
+
         let path = repo_root.join(line);
-        if !path.exists() {
+        if !path.starts_with(scan_root) {
             continue;
         }
 
-        let Ok(canonical) = path.canonicalize() else {
+        if !path.is_file() {
             continue;
-        };
-
-        if canonical.starts_with(scan_root) {
-            files.push(canonical);
         }
+
+        files.push(path);
     }
 
     Ok(files)
